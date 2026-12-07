@@ -10,7 +10,11 @@ from rag_diagnostic.stage_diagnosis import reconstruct, unknown, validate
 
 
 def trace_and_assessment(status="FAULT"):
-    case = next(c for c in build_cases() if c["description"] == "CHUNK_FRAGMENTATION")
+    case = next(
+        case for case in build_cases()
+        if case["scenario_id"] == "aster-retrieval"
+        and case["expected_faults"] == ["CHUNK_FRAGMENTATION"]
+    )
     rows = [unknown(m, "insufficient evidence") for m in MECHANISM_STAGE]
     row = next(r for r in rows if r["mechanism"] == "CHUNK_FRAGMENTATION")
     row.update(

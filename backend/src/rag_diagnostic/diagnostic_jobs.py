@@ -22,17 +22,8 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def stage_name(stage):
-    return {
-        "normalization": "parsing",
-        "embedding": "document_embedding",
-        "selection": "retrieval",
-        "context": "context_assembly",
-    }.get(stage, stage)
-
-
 def present_report(report):
-    """Expose the validated technical mechanism without relabeling it as an FP category."""
+    """Expose the validated technical attribution and evidence for the trace explorer."""
     root = report["root_cause"]
     observations = report["observations"]
     judge = observations["judge"]
@@ -59,16 +50,12 @@ def present_report(report):
         },
         "verdict": {
             "status": report["status"],
-            "primary_stage": stage_name(root["technical_stage"]) if root else None,
-            "category": None,
+            "primary_stage": root["technical_stage"] if root else None,
             "mechanism": root["mechanism"] if root else None,
             "confidence": root["confidence"] if root else None,
             "contributing_stages": list(
-                dict.fromkeys(
-                    stage_name(row["technical_stage"]) for row in report["contributing_failures"]
-                )
+                dict.fromkeys(row["technical_stage"] for row in report["contributing_failures"])
             ),
-            "unresolved_categories": [],
             "unresolved_mechanisms": report["unresolved_issues"],
             "evaluations": report["evaluations"],
             "summary": root["rationale"]
@@ -81,8 +68,7 @@ def present_report(report):
             ),
             "evidence_trail": [
                 {
-                    "stage": stage_name(row["technical_stage"]),
-                    "category": None,
+                    "stage": row["technical_stage"],
                     "mechanism": row["mechanism"],
                     "finding": row["rationale"],
                     "citations": row["evidence"],
@@ -98,8 +84,6 @@ class DiagnosticWorker:
     def __init__(self, store, model, config=None, engine_factory=DiagnosticEngine):
         self.store, self.model = store, model
         self.config = config or DiagnosticConfig()
-        if self.config.assessment_mode != "stage":
-            raise ValueError("The diagnostic server requires assessment_mode=stage")
         self.engine_factory = engine_factory
 
     def request(self, row, *, retry=False):

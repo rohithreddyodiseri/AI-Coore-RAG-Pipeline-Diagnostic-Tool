@@ -87,8 +87,31 @@ class PipelineTrace:
             value = recorded.get("outputs")
             if stage == "prompt_construction":
                 value = {"text": value["context"], "chunk_ids": value["chunk_ids"]}
+                boundary = next(
+                    (e["outputs"] for e in reversed(self.events)
+                     if e["stage"] == "context_boundary"), {}
+                )
+                value.update(boundary)
+            elif stage == "query_embedding":
+                span.input({
+                    **inputs,
+                    "configuration": {
+                        "model": inputs["model"],
+                        "revision": None,
+                        "preprocessing": "identity",
+                        "normalized": True,
+                        "dimension": len(value[0]) if value else None,
+                    },
+                })
             elif stage == "generation":
                 value = value["output_text"]
+                actual = next(
+                    (event["inputs"] for event in reversed(self.events)
+                     if event["stage"] == "generation_request"),
+                    None,
+                )
+                if actual is not None:
+                    span.input(actual)
             elif stage == "retrieval":
                 value = [
                     {
@@ -165,6 +188,12 @@ class PipelineTrace:
                         ),
                     }
                     payload["generation_instructions"] = output["instructions"]
+                    boundary = next(
+                        (e["outputs"] for e in reversed(self.events)
+                         if e["stage"] == "context_boundary"), {}
+                    )
+                    stage.update(boundary)
+                    stage["output_data"].update(boundary)
             elif name == "generation":
                 actual = stages.get("generation", {}).get("actual_request")
                 stage["input_data"] = {

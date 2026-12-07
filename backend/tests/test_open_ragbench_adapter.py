@@ -106,13 +106,10 @@ def diagnoser(tmp_path, reply):
     config = DiagnosticConfig(
         runs_dir=str(tmp_path / "runs"),
         judge_cache=str(tmp_path / "judge.json"),
-        assessment_mode="legacy_fp",
     )
     return Diagnoser(
         config,
-        LLMJudge(
-            config.judge_model, config.judge_cache, FakeClient(reply), assessment_mode="legacy_fp"
-        ),
+        LLMJudge(config.judge_model, config.judge_cache, FakeClient(reply)),
     )
 
 
@@ -126,25 +123,18 @@ def test_adapter_collects_actual_corpus(tmp_path, corpus):
 
 
 def test_real_pipeline_artifacts_reach_llm_without_gold(tmp_path, corpus):
-    from conftest import cite, report, sample_trace
+    from conftest import judge_reply
 
     observed = []
 
     def reply(request):
         artifacts = json.loads(request["contents"])["artifacts"]
         observed.append(artifacts)
-        result = report(sample_trace(), clear=True)
-        for row in result["evaluations"]:
-            row["evidence"] = [
-                cite(artifacts, "query"),
-                cite(artifacts, "context.text"),
-                cite(artifacts, "generation.answer"),
-            ]
-        return result
+        return judge_reply()
 
     adapter = make_adapter(tmp_path, corpus)
     verdict = diagnoser(tmp_path, reply).diagnose(QUERY, adapter)
-    assert verdict.status == "no_failure", verdict.render()
+    assert verdict.status == "abstained", verdict.render()
     assert "generation.instructions" in observed[0]
     assert "deep.manifest" in observed[0]
     assert "87 percent" in observed[0]["context.text"]["text"]
@@ -183,7 +173,7 @@ def test_ask_and_diagnostic_capture_execute_same_real_pipeline(tmp_path, corpus)
 def test_direct_query_cli_executes_target_once_and_writes_report(
     tmp_path, corpus, monkeypatch, capsys
 ):
-    from conftest import FakeClient, cite, report, sample_trace
+    from conftest import FakeClient, judge_reply
 
     from rag_diagnostic import cli
 
@@ -197,25 +187,14 @@ def test_direct_query_cli_executes_target_once_and_writes_report(
 
     adapter.pipeline.generate = capture
 
-    def reply(request):
-        artifacts = json.loads(request["contents"])["artifacts"]
-        result = report(sample_trace(), clear=True)
-        for row in result["evaluations"]:
-            row["evidence"] = [
-                cite(artifacts, "query"),
-                cite(artifacts, "context.text"),
-                cite(artifacts, "generation.answer"),
-            ]
-        return result
+    def reply(_):
+        return judge_reply()
 
     config = DiagnosticConfig(
         runs_dir=str(tmp_path / "runs"),
         judge_cache=str(tmp_path / "judge.json"),
-        assessment_mode="legacy_fp",
     )
-    judge = LLMJudge(
-        config.judge_model, config.judge_cache, FakeClient(reply), assessment_mode="legacy_fp"
-    )
+    judge = LLMJudge(config.judge_model, config.judge_cache, FakeClient(reply))
     connected = Diagnoser(config, judge)
     factories = []
 

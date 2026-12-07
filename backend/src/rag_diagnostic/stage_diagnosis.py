@@ -5,18 +5,137 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
+from rag_diagnostic.boundary_comparisons import (
+    comparison_artifacts,
+    embedding_comparison,
+    index_comparison,
+    normalized_documents,
+    removed_source_passages,
+    reranking_comparison,
+    truncation_comparison,
+)
 from rag_diagnostic.mechanisms import FAILURE_TAXONOMY, MECHANISM_STAGE, ROW_PROPERTIES, VERSION
 from rag_diagnostic.runlog import RunRecord, append_jsonl
 
+_JSON_INSTRUCTION = re.compile(
+    r"(?:return|respond with|output) only (?:valid )?JSON"
+    r'(?: with a single key "([^"\n]+)")?\.?',
+    re.IGNORECASE,
+)
+GENERATION_EXTRACTION = frozenset({
+    "INCORRECT_EVIDENCE_EXTRACTION", "PARTIAL_EVIDENCE_EXTRACTION",
+})
+STRUCTURAL_CITATIONS = {
+    "EXTRACTION_LOSS": ("boundary.parsing",),
+    "CHUNK_FRAGMENTATION": ("boundary.chunking", "boundary.parsing"),
+    "EMBEDDING_MISMATCH": ("boundary.document_embedding", "boundary.query_embedding"),
+    "INDEXING_FAILURE": ("boundary.indexing", "boundary.chunking", "boundary.document_embedding"),
+    "TOP_K_EXCLUSION": ("retrieval.manifest",),
+    "RERANKING_DEGRADATION": ("retrieval.manifest", "reranking.manifest"),
+    "CONTEXT_TRUNCATION": ("boundary.context_assembly",),
+    "INCORRECT_EVIDENCE_EXTRACTION": ("boundary.generation",),
+    "PARTIAL_EVIDENCE_EXTRACTION": ("boundary.generation",),
+}
+COMPARISON_CITATIONS = {
+    "EMBEDDING_MISMATCH": "comparison.embedding",
+    "INDEXING_FAILURE": "comparison.indexing",
+    "RERANKING_DEGRADATION": "comparison.reranking",
+    "CONTEXT_TRUNCATION": "comparison.truncation",
+}
 
-def reconstruct(trace):
+
+def _reject_json_constant(value):
+    raise ValueError(f"{value} is not valid JSON")
+
+
+def _object_without_duplicate_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("JSON object contains duplicate keys")
+    return result
+
+
+def _check_json_instruction(artifacts):
+    if "generation.answer" not in artifacts:
+        return None
+    for ref in ("generation.instructions", "query"):
+        for line in artifacts.get(ref, {}).get("text", "").splitlines():
+            match = _JSON_INSTRUCTION.fullmatch(line.strip())
+            if match:
+                break
+        else:
+            continue
+        break
+    else:
+        return None
+    answer = artifacts["generation.answer"]["text"]
+    key = match[1]
+    try:
+        value = json.loads(
+            answer,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_object_without_duplicate_keys,
+        )
+        valid = key is None or isinstance(value, dict) and set(value) == {key}
+    except (ValueError, RecursionError):
+        valid = False
+    answer_ref = "generation.answer" if answer.strip() else "generation.manifest"
+    return {
+        **unknown(
+            "OUTPUT_FORMAT_VIOLATION",
+            "The response satisfies the explicit JSON-only constraint."
+            if valid
+            else "The response violates the explicit JSON-only constraint.",
+        ),
+        "technical_stage": "generation",
+        "status": "CLEAR" if valid else "FAULT",
+        "confidence": 1.0,
+        "evidence": [
+            {"artifact_id": name, "quote": artifacts[name]["text"]} for name in (ref, answer_ref)
+        ],
+        "unresolved_questions": [],
+    }
+
+
+def reconstruct(trace, *, recorded_trace=None):
     from rag_diagnostic.diagnostic_engine import trace_artifacts
 
     artifacts = trace_artifacts(trace)
+    delivered = trace.get("stages", {}).get("generation", {}).get("input_data", {})
+    if isinstance(delivered.get("delivered_context"), str):
+        artifacts["generation.delivered_context"] = {
+            "stage": "generation", "kind": "context", "text": delivered["delivered_context"],
+        }
+        artifacts["generation.delivery_manifest"] = {
+            "stage": "generation", "kind": "manifest",
+            "text": json.dumps({"characters": len(delivered["delivered_context"])}),
+        }
+    # Keep source text in its citable artifact, rather than serializing it again
+    # inside each stage input and boundary. References are lossless and explicit.
+    text_refs = {}
+    for key, artifact in artifacts.items():
+        if artifact["kind"] != "stage_input" and artifact.get("text"):
+            text_refs.setdefault(artifact["text"], key)
+
+    def compact(value):
+        if isinstance(value, str) and value in text_refs:
+            return {"artifact_id": text_refs[value]}
+        if isinstance(value, dict):
+            return {key: compact(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [compact(item) for item in value]
+        return value
+
+    for artifact in artifacts.values():
+        if artifact["kind"] == "stage_input":
+            artifact["text"] = json.dumps(
+                compact(json.loads(artifact["text"])), sort_keys=True, allow_nan=False
+            )
     boundaries = {}
     if "execution_status" in trace:
         artifacts["boundary.execution"] = {
@@ -35,30 +154,24 @@ def reconstruct(trace):
                 ]
             }
         key = f"boundary.{stage}"
+        record = compact(record)
+        input_key = f"{stage}.input"
+        if "input_data" in record and input_key in artifacts:
+            record["input_data"] = {"artifact_id": input_key}
         artifacts[key] = {
             "stage": stage,
             "kind": "boundary",
             "text": json.dumps(record, sort_keys=True, allow_nan=False),
         }
-        boundaries[stage] = record
+        boundaries[stage] = {"artifact_id": key}
     if "output_constraints" in trace:
         artifacts["boundary.output_constraints"] = {
             "stage": "generation",
             "kind": "boundary",
             "text": json.dumps(trace["output_constraints"], sort_keys=True),
         }
-    delivered = trace.get("stages", {}).get("generation", {}).get("input_data", {})
-    if isinstance(delivered.get("delivered_context"), str):
-        artifacts["generation.delivered_context"] = {
-            "stage": "generation",
-            "kind": "context",
-            "text": delivered["delivered_context"],
-        }
-        artifacts["generation.delivery_manifest"] = {
-            "stage": "generation",
-            "kind": "manifest",
-            "text": json.dumps({"characters": len(delivered["delivered_context"])}),
-        }
+    recorded_stages = (recorded_trace if recorded_trace is not None else trace).get("stages", {})
+    artifacts.update(comparison_artifacts(trace, artifacts, recorded_stages=recorded_stages))
     return artifacts, boundaries
 
 
@@ -84,7 +197,58 @@ def _output(trace, stage):
     return trace.get("stages", {}).get(stage, {}).get("output_data")
 
 
-def technical_check(mechanism, trace, row, artifacts):
+def _complete_fault_citations(mechanism, row, artifacts):
+    """Link recorded boundaries to evidence the judge already cited."""
+    required = STRUCTURAL_CITATIONS.get(mechanism)
+    if required is None:
+        return row
+    refs = {c["artifact_id"] for c in row["evidence"]}
+    anchor_prefix = {
+        "EXTRACTION_LOSS": "corpus.document.",
+        "CHUNK_FRAGMENTATION": "chunking.chunk.",
+        "TOP_K_EXCLUSION": "deep.chunk.",
+        "RERANKING_DEGRADATION": "retrieval.chunk.",
+    }.get(mechanism)
+    if anchor_prefix:
+        minimum = 2 if mechanism == "CHUNK_FRAGMENTATION" else 1
+        anchored = sum(key.startswith(anchor_prefix) for key in refs) >= minimum
+    elif mechanism in GENERATION_EXTRACTION:
+        anchored = {"generation.delivered_context", "generation.answer"} <= refs
+    else:
+        comparison = COMPARISON_CITATIONS.get(mechanism)
+        anchored = bool(refs.intersection(required) or comparison in refs)
+        if mechanism == "INDEXING_FAILURE":
+            anchored = anchored or "indexing.manifest" in refs
+    if not anchored:
+        return row
+
+    candidates = [*required, COMPARISON_CITATIONS.get(mechanism)]
+    if mechanism == "EXTRACTION_LOSS":
+        candidates.extend(
+            "comparison.extraction." + key.rsplit(".", 1)[-1]
+            for key in sorted(refs) if key.startswith("corpus.document.")
+        )
+    additions = [
+        {"artifact_id": key, "quote": artifacts[key]["text"]}
+        for key in candidates if key in artifacts and key not in refs
+    ]
+    if not additions:
+        return row
+    return {
+        **row,
+        "evidence": [*row["evidence"], *additions],
+        "derived_evidence": additions,
+        "validation_notes": [
+            "Python attached recorded boundary evidence and verified the mechanism checks."
+        ],
+    }
+
+
+def _normalized_words(text):
+    return " ".join(re.findall(r"\w+", text.casefold()))
+
+
+def technical_check(mechanism, trace, row, artifacts, *, recorded_stages):
     """Verify observable prerequisites. Semantic relevance remains a judge hypothesis."""
     refs = {c["artifact_id"] for c in row["evidence"]}
 
@@ -120,12 +284,8 @@ def technical_check(mechanism, trace, row, artifacts):
         require(artifacts["corpus.manifest"]["complete"], "original corpus view is incomplete")
     elif mechanism == "EXTRACTION_LOSS":
         cite("boundary.parsing")
-        corpus = trace.get("corpus", {})
-        parsed = _output(trace, "parsing")
-        require(
-            isinstance(parsed, list) and trace["stages"]["parsing"].get("complete") is True,
-            "complete normalized document boundary required",
-        )
+        parsed = normalized_documents(recorded_stages)
+        require(parsed, "complete normalized document boundary required")
         sources = [
             artifacts[c["artifact_id"]] | {"quote": c["quote"]}
             for c in row["evidence"]
@@ -133,18 +293,20 @@ def technical_check(mechanism, trace, row, artifacts):
         ]
         require(bool(sources), "must cite original document content")
         for source in sources:
-            texts = [
-                p["text"]
-                for p in parsed
-                if p.get("doc_id", p.get("metadata", {}).get("doc_id")) == source["doc_id"]
-            ]
-            require(bool(texts), "source-to-normalized document identity is unobserved")
+            normalized = parsed.get(source["doc_id"])
+            require(normalized is not None, "source-to-normalized document identity is unobserved")
+            removed = removed_source_passages(source["text"], normalized)
             if fault:
                 require(
-                    source["quote"] not in "\n".join(texts),
-                    "cited source passage survived normalization",
+                    any(p in source["quote"] or source["quote"] in p for p in removed),
+                    "cited source passage has no verified normalization loss",
                 )
-        require(bool(corpus.get("documents")), "original source unavailable")
+            else:
+                require(not removed, "source text was removed during normalization")
+                require(
+                    source["doc_id"] not in trace["corpus"].get("truncated_document_ids", []),
+                    "cited source document is incomplete",
+                )
     elif mechanism == "CHUNK_FRAGMENTATION":
         cite("boundary.chunking", "boundary.parsing")
         chunks, parsed = _output(trace, "chunking"), _output(trace, "parsing")
@@ -191,35 +353,27 @@ def technical_check(mechanism, trace, row, artifacts):
         )
     elif mechanism == "EMBEDDING_MISMATCH":
         cite("boundary.document_embedding", "boundary.query_embedding")
-        stages = trace["stages"]
-        doc = stages.get("document_embedding", {}).get("configuration", {})
-        query = stages.get("query_embedding", {}).get("configuration", {})
-        fields = ("model", "revision", "dimension", "preprocessing", "normalized")
-        comparable = [k for k in fields if doc.get(k) is not None and query.get(k) is not None]
-        mismatch = any(doc[k] != query[k] for k in comparable)
+        comparison = embedding_comparison(trace["stages"])
+        mismatch = bool(comparison["differences"])
         require(
-            mismatch if fault else all(k in comparable for k in fields) and not mismatch,
+            mismatch if fault else not comparison["unobserved_fields"] and not mismatch,
             "configuration mismatch unproven or compatibility evidence incomplete",
         )
     elif mechanism == "INDEXING_FAILURE":
         cite("boundary.indexing", "boundary.chunking", "boundary.document_embedding")
-        index = _output(trace, "indexing") or {}
+        comparison = index_comparison(recorded_stages)
         require(
-            index.get("complete") is True and isinstance(index.get("indexed_ids"), list),
-            "complete acknowledged indexed ID set required",
+            comparison is not None, "complete acknowledged index and unique ID mappings required"
         )
-        chunks, embeddings = _output(trace, "chunking"), _output(trace, "document_embedding")
         require(
-            isinstance(chunks, list) and isinstance(embeddings, list),
-            "generated ID mappings required",
+            not comparison["unembedded"],
+            "embedding output incomplete; indexing cause is not isolated",
         )
-        generated = {c["chunk_id"] for c in chunks}
-        embedded = {c["chunk_id"] for c in embeddings}
         require(
-            generated <= embedded, "embedding output incomplete; indexing cause is not isolated"
+            bool(comparison["missing"]) if fault
+            else comparison["generated_view_complete"] and not comparison["missing"],
+            "index membership contradicts assessment or the generated chunk view is incomplete",
         )
-        missing = generated - set(index["indexed_ids"])
-        require(bool(missing) if fault else not missing, "index membership contradicts assessment")
     elif mechanism == "TOP_K_EXCLUSION":
         cite("retrieval.manifest")
         cutoff = artifacts["retrieval.manifest"]["cutoff"]
@@ -242,14 +396,9 @@ def technical_check(mechanism, trace, row, artifacts):
     elif mechanism == "RERANKING_DEGRADATION":
         cite("retrieval.manifest", "reranking.manifest")
         if fault:
-            before = [artifacts[k] for k in refs if k.startswith("retrieval.chunk.")]
-            after = {
-                a["chunk_id"]: a["rank"]
-                for k, a in artifacts.items()
-                if k.startswith("reranking.chunk.")
-            }
             require(
-                any(a["chunk_id"] not in after or after[a["chunk_id"]] > a["rank"] for a in before),
+                any(change["candidate_artifact"] in refs
+                    for change in reranking_comparison(trace["stages"], artifacts) or []),
                 "no cited candidate demotion or removal",
             )
     elif mechanism in ("SIMILARITY_CUTOFF_EXCLUSION", "TOKEN_BUDGET_EXCLUSION"):
@@ -301,13 +450,10 @@ def technical_check(mechanism, trace, row, artifacts):
             )
     elif mechanism == "CONTEXT_TRUNCATION":
         cite("boundary.context_assembly")
-        context = trace["stages"]["context_assembly"]
-        pre, post = context.get("pre_truncation"), context.get("post_truncation")
+        comparison = truncation_comparison(trace["stages"])
+        require(comparison is not None, "comparable before/after truncation text required")
         require(
-            isinstance(pre, str) and isinstance(post, str), "before/after truncation text required"
-        )
-        require(
-            (pre != post and post in pre) if fault else pre == post,
+            bool(comparison["removed"]) if fault else not comparison["changed"],
             "truncation boundary contradicts claim",
         )
     elif mechanism == "CONTEXT_DELIVERY_LOSS":
@@ -327,9 +473,9 @@ def technical_check(mechanism, trace, row, artifacts):
             assembled not in delivered if fault else assembled in delivered,
             "delivery boundary contradicts claim",
         )
-    elif mechanism in ("INCORRECT_EVIDENCE_EXTRACTION", "PARTIAL_EVIDENCE_EXTRACTION"):
+    elif mechanism in GENERATION_EXTRACTION:
         cite("generation.delivered_context", "generation.answer", "boundary.generation")
-        if mechanism.startswith("PARTIAL"):
+        if fault or mechanism == "PARTIAL_EVIDENCE_EXTRACTION":
             cite("query")
         delivered = artifacts["generation.delivered_context"]["text"]
         prompt = trace["stages"]["generation"]["input_data"].get("prompt")
@@ -337,6 +483,22 @@ def technical_check(mechanism, trace, row, artifacts):
             bool(delivered.strip()) and isinstance(prompt, str) and delivered in prompt,
             "actual delivered evidence is unavailable",
         )
+        if fault:
+            fact = row.get("delivered_fact")
+            require(isinstance(fact, str) and bool(fact.strip()),
+                    "cite the exact delivered passage supporting the specific extraction error")
+            require(
+                any(fact in citation["quote"] for citation in row["evidence"]
+                    if citation["artifact_id"] == "generation.delivered_context"),
+                "the claimed missing or misread fact is absent from the cited delivered passage",
+            )
+            if mechanism == "PARTIAL_EVIDENCE_EXTRACTION":
+                answer = _normalized_words(artifacts["generation.answer"]["text"])
+                requested = _normalized_words(fact)
+                require(
+                    bool(requested) and f" {requested} " not in f" {answer} ",
+                    "the cited fact already appears in the answer",
+                )
     elif mechanism in ("OUTPUT_FORMAT_VIOLATION", "SPECIFICITY_MISMATCH"):
         cite("generation.answer")
         require(
@@ -344,15 +506,6 @@ def technical_check(mechanism, trace, row, artifacts):
             "explicit request constraint citation required",
         )
         constraint = trace.get("output_constraints", {})
-        if mechanism == "OUTPUT_FORMAT_VIOLATION":
-            from rag_diagnostic.diagnostic_engine import _deterministic_checks
-
-            observed = _deterministic_checks(artifacts).get("FP5")
-            if observed is not None:
-                require(
-                    (observed["status"] == "fault") == fault,
-                    "explicit JSON format check contradicts assessment",
-                )
         if mechanism == "OUTPUT_FORMAT_VIOLATION" and constraint.get("type") == "json":
             cite("boundary.output_constraints")
             try:
@@ -392,7 +545,7 @@ def technical_check(mechanism, trace, row, artifacts):
         )
 
 
-def validate(raw, artifacts, trace, threshold):
+def validate(raw, artifacts, trace, threshold, *, recorded_trace=None):
     from rag_diagnostic.diagnostic_engine import _citations
 
     if not isinstance(raw, dict) or set(raw) != {"evaluations"}:
@@ -405,12 +558,17 @@ def validate(raw, artifacts, trace, threshold):
         or sorted(r.get("mechanism", "") for r in rows) != sorted(MECHANISM_STAGE)
     ):
         raise ValueError("every technical mechanism must be assessed exactly once")
+    recorded_stages = (recorded_trace if recorded_trace is not None else trace).get("stages", {})
     results = []
     for mechanism in MECHANISM_STAGE:
         row = next(r for r in rows if r["mechanism"] == mechanism)
         try:
             if (
-                set(row) != set(ROW_PROPERTIES)
+                not (set(ROW_PROPERTIES) <= row.keys() <= set(ROW_PROPERTIES) | {"delivered_fact"})
+                or (
+                    row.get("delivered_fact") is not None
+                    and not isinstance(row["delivered_fact"], str)
+                )
                 or row["stage"] != MECHANISM_STAGE[mechanism]
                 or row["status"] not in ("FAULT", "CLEAR", "UNKNOWN", "NOT_APPLICABLE")
                 or row["designation"] not in ("primary", "contributing", None)
@@ -438,27 +596,8 @@ def validate(raw, artifacts, trace, threshold):
                 raise ValueError("non-fault cannot have causal designation")
             if row["contradicting_evidence"] and row["status"] == "FAULT":
                 raise ValueError("contradictory evidence requires resolution before attribution")
-            if mechanism == "CHUNK_FRAGMENTATION" and row["status"] == "FAULT":
-                # Resolve structural lineage behind already cited chunks. These
-                # records prove offsets/identity; they never establish semantic
-                # fragmentation without a judge fault hypothesis.
-                refs = {c["artifact_id"] for c in row["evidence"]}
-                cited_chunks = [artifacts[k] for k in refs if k.startswith("chunking.chunk.")]
-                if len(cited_chunks) >= 2:
-                    additions = [
-                        {"artifact_id": key, "quote": artifacts[key]["text"]}
-                        for key in ("boundary.chunking", "boundary.parsing")
-                        if key in artifacts and key not in refs
-                    ]
-                    row["evidence"] = [*row["evidence"], *additions]
-                    # Reject rather than repair broken or ambiguous provenance.
-                    technical_check(mechanism, trace, row, artifacts)
-                    if additions:
-                        row["derived_evidence"] = additions
-                        row["validation_notes"] = [
-                            "Python attached recorded parsing/chunking boundaries after "
-                            "verifying cited chunk IDs, section lineage and exact offsets."
-                        ]
+            if row["status"] == "FAULT":
+                row = _complete_fault_citations(mechanism, row, artifacts)
             unused = trace.get("stages", {}).get("reranking", {}).get("status") == "not_used"
             if mechanism == "RERANKING_DEGRADATION" and unused:
                 if row["status"] != "NOT_APPLICABLE":
@@ -473,7 +612,7 @@ def validate(raw, artifacts, trace, threshold):
                 if trace.get("stages", {}).get(stage, {}).get("status") != "not_used":
                     raise ValueError("not-applicable requires explicitly unused stage")
             else:
-                technical_check(mechanism, trace, row, artifacts)
+                technical_check(mechanism, trace, row, artifacts, recorded_stages=recorded_stages)
             row["technical_stage"] = row["stage"]
             if mechanism == "UNCLASSIFIED_OPERATIONAL_FAILURE" and row["status"] == "FAULT":
                 row["technical_stage"] = next(
@@ -489,28 +628,14 @@ def validate(raw, artifacts, trace, threshold):
     # Machine-checkable output constraints take precedence over the judge's
     # semantic hypothesis. Exact parsing can also repair a judge row whose
     # citations failed validation.
-    from rag_diagnostic.diagnostic_engine import _deterministic_checks
-
-    format_check = _deterministic_checks(artifacts).get("FP5")
+    format_check = _check_json_instruction(artifacts)
     if format_check is not None:
-        replacement = {
-            "mechanism": "OUTPUT_FORMAT_VIOLATION",
-            "stage": "generation",
-            "technical_stage": "generation",
-            "status": "FAULT" if format_check["status"] == "fault" else "CLEAR",
-            "designation": None,
-            "confidence": 1.0,
-            "evidence": format_check["evidence"],
-            "contradicting_evidence": [],
-            "rationale": format_check["rationale"],
-            "unresolved_questions": [],
-        }
         index = next(
             index
             for index, row in enumerate(results)
             if row["mechanism"] == "OUTPUT_FORMAT_VIOLATION"
         )
-        results[index] = replacement
+        results[index] = format_check
 
     order = [
         "corpus",
@@ -560,21 +685,6 @@ class StageVerdict:
         return self.root_cause["confidence"] if self.root_cause else 0.0
 
     @property
-    def stages(self):
-        return tuple(
-            dict.fromkeys(r["technical_stage"] for r in self.evaluations if r["status"] == "FAULT")
-        )
-
-    @property
-    def failure_categories(self):
-        """Compatibility for offline scoring: these are technical mechanism labels."""
-        return tuple(r["mechanism"] for r in self.evaluations if r["status"] == "FAULT")
-
-    @property
-    def suspects(self):
-        return ()
-
-    @property
     def primary_fault_stage(self):
         return self.root_cause["technical_stage"] if self.root_cause else None
 
@@ -611,7 +721,8 @@ def diagnose_stages(engine, trace, run_id=None, pipeline=None, run=None):
         from rag_diagnostic.diagnostic_engine import _reject_oracles
 
         _reject_oracles(pipeline)
-        artifacts, boundaries = reconstruct(engine._judge_view(trace))
+        judge_view = engine._judge_view(trace)
+        artifacts, boundaries = reconstruct(judge_view, recorded_trace=trace)
         source = hashlib.sha256()
         root = Path(__file__).parent.parent
         for path in sorted(root.rglob("*.py")):
@@ -627,7 +738,9 @@ def diagnose_stages(engine, trace, run_id=None, pipeline=None, run=None):
             source_sha256=source.hexdigest(),
             pipeline=pipeline,
         )
-        encoded = json.dumps(payload, sort_keys=True, allow_nan=False)
+        from rag_diagnostic.judge import judge_prompt
+
+        encoded = judge_prompt(payload)
         observations = dict(
             input=payload,
             trace=trace,
@@ -644,8 +757,9 @@ def diagnose_stages(engine, trace, run_id=None, pipeline=None, run=None):
                 rows = validate(
                     json.loads(response.raw_output),
                     artifacts,
-                    engine._judge_view(trace),
+                    judge_view,
                     engine.config.abstain_below,
+                    recorded_trace=trace,
                 )
             except (ValueError, TypeError, KeyError) as error:
                 rows = [unknown(m, str(error)) for m in MECHANISM_STAGE]

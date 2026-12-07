@@ -1,25 +1,16 @@
-"""Stage-based technical diagnosis of immutable traces, without gold answers.
-
-Semantic decisions belong to the LLM. Python validates the response schema,
-provenance, boundary observability, confidence, and summary consistency.
-The FP1–FP7 implementation below is retained only for explicit legacy_fp mode;
-the default dispatches to stage_diagnosis.
-"""
+"""Reconstruct and diagnose captured RAG traces without reference answers."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import re
-from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from gemini_client import GeminiAPIError
 from rag_diagnostic.config import DiagnosticConfig
 from rag_diagnostic.judge import Judge, build_judge, citation_spans
 from rag_diagnostic.runlog import RunRecord, append_jsonl
-from rag_diagnostic.taxonomy import BY_CODE, CATEGORIES, PAPER_URL, STAGES
+from rag_diagnostic.stage_diagnosis import StageVerdict, diagnose_stages
 
 FORBIDDEN = {
     "reference_answer",
@@ -27,6 +18,9 @@ FORBIDDEN = {
     "expected_answer",
     "gold_answer",
     "fault_type",
+    "failure_mechanism",
+    "expected_root",
+    "expected_faults",
     "failure_category",
     "failure_categories",
 }
@@ -41,10 +35,6 @@ def _reject_oracles(value):
     elif isinstance(value, list):
         for nested in value:
             _reject_oracles(nested)
-
-
-def _number(value):
-    return type(value) in (int, float) and 0 <= value <= 1
 
 
 def trace_artifacts(trace: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -192,21 +182,6 @@ def trace_artifacts(trace: dict[str, Any]) -> dict[str, dict[str, Any]]:
             selection=corpus.get("selection", "all supplied documents"),
             truncated_document_ids=corpus.get("truncated_document_ids", []),
         )
-        source = corpus.get("source_document")
-        if (
-            isinstance(source, str)
-            and source
-            and trace["query"].startswith(f"Use only source document {source}. ")
-            and complete
-            and corpus.get("total_documents", len(doc_ids)) == len(doc_ids)
-            and not corpus.get("truncated_document_ids")
-            and not doc_ids
-        ):
-            manifest(
-                "corpus.source_membership", "corpus",
-                source_document=source, scope=corpus["scope"], snapshot_id=corpus["snapshot_id"],
-                document_count=0,
-            )
     for name in ("retrieval", "reranking", "context_assembly", "generation"):
         stage = stages.get(name, {})
         if "input_data" in stage:
@@ -289,79 +264,6 @@ def trace_artifacts(trace: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return artifacts
 
 
-@dataclass
-class Verdict:
-    run_id: str
-    query: str
-    status: str
-    primary_fault_stage: str | None
-    failure_category: str
-    confidence: float
-    contributing_stages: tuple[str, ...]
-    stages: tuple[str, ...]
-    failure_categories: tuple[str, ...]
-    evidence: list[dict]
-    evaluations: list[dict]
-    unresolved_categories: tuple[str, ...]
-    attribution_complete: bool
-    answer: str
-    explanation: list[str]
-    suspects: tuple[str, ...] = ()
-    observations: dict[str, Any] = field(default_factory=dict)
-    run: RunRecord | None = None
-    operational_failures: list[dict] = field(default_factory=list)
-
-    @property
-    def attributions(self):
-        return [evaluation for evaluation in self.evaluations if evaluation["status"] == "fault"]
-
-    def to_dict(self, include_run=True):
-        result = json.loads(json.dumps(asdict(self), allow_nan=False))
-        result["attributions"] = self.attributions
-        if not include_run:
-            result.pop("run")
-        return result
-
-    def render(self):
-        lines = [
-            f"Query: {self.query}",
-            f"Run: {self.run_id}",
-            f"Answer: {self.answer}",
-            f"Verdict: {self.status}; {self.failure_category}; "
-            f"stage: {self.primary_fault_stage or 'unknown'}; confidence: {self.confidence:.2f}",
-            "Confidence is an uncalibrated evidence score.",
-            *self.explanation,
-        ]
-        if self.contributing_stages:
-            lines.append("Contributing stages: " + ", ".join(self.contributing_stages))
-        for row in self.evaluations:
-            lines.append(
-                f"  {row['category']} {BY_CODE[row['category']].name}: "
-                f"{row['status']} ({row['confidence']:.2f}) - {row['rationale']}"
-            )
-            for citation in row["evidence"]:
-                lines.append(f"    [{citation['artifact_id']}] {citation['quote']}")
-            for contributor in row["contributing_stages"]:
-                lines.append(f"    Contributor {contributor['stage']}: {contributor['rationale']}")
-                for citation in contributor["evidence"]:
-                    lines.append(f"      [{citation['artifact_id']}] {citation['quote']}")
-        if self.unresolved_categories:
-            lines.append("Unresolved: " + ", ".join(self.unresolved_categories))
-        return "\n".join(lines)
-
-
-def _unknown(code, reason):
-    return {
-        "category": code,
-        "status": "unknown",
-        "stage": None,
-        "confidence": 0.0,
-        "rationale": reason,
-        "evidence": [],
-        "contributing_stages": [],
-    }
-
-
 def _citations(evidence, artifacts):
     if not isinstance(evidence, list) or not evidence:
         raise ValueError("non-unknown evaluations require artifact citations")
@@ -393,252 +295,6 @@ def _citations(evidence, artifacts):
     return resolved
 
 
-def _boundaries(row, refs, artifacts):
-    """Reject unsupported premises; do not decide semantic correctness with strings."""
-    code, stage = row["category"], row["stage"]
-    if stage not in BY_CODE[code].stages:
-        raise ValueError("fault stage is incompatible with the category")
-
-    def cited(prefix):
-        return any(ref.startswith(prefix) for ref in refs)
-
-    if code == "FP1":
-        if (
-            not artifacts.get("corpus.manifest", {}).get("complete")
-            or "corpus.manifest" not in refs
-        ):
-            raise ValueError("FP1 requires a cited complete scoped corpus snapshot")
-        if "query" not in refs:
-            raise ValueError("FP1 requires a query citation")
-    elif code == "FP2":
-        if stage == "retrieval":
-            if "retrieval.manifest" not in refs:
-                raise ValueError("FP2 requires an observed retrieval cutoff/selection")
-            cutoff = artifacts["retrieval.manifest"]["cutoff"]
-            selected = artifacts["retrieval.manifest"]["chunk_ids"]
-            broader = [
-                artifacts[ref]
-                for ref in refs
-                if ref.startswith("deep.chunk.")
-                and cutoff is not None
-                and artifacts[ref]["rank"] > cutoff
-                and artifacts[ref]["chunk_id"] not in selected
-            ]
-            if not broader:
-                raise ValueError(
-                    "FP2 requires an observed unselected lower-ranked source from deeper retrieval"
-                )
-        elif not (cited("retrieval.") and cited("reranking.")):
-            raise ValueError("reranking fault requires both observed boundaries")
-    elif code == "FP3":
-        omissions = artifacts.get("context.omissions")
-        if stage == "context_assembly" and omissions is not None:
-            omitted = {item["artifact_id"] for item in omissions["omitted_chunks"]}
-            if not (refs & omitted and cited("context.")):
-                raise ValueError("FP3 requires citing a chunk omitted at the context boundary")
-        elif not (cited("retrieval.chunk.") and cited("context.")):
-            raise ValueError("FP3 requires retrieved content and the actual context boundary")
-        if stage == "reranking" and not cited("reranking."):
-            raise ValueError("reranking attribution requires observed reranker evidence")
-    elif code in ("FP4", "FP7"):
-        if code == "FP7" and "query" not in refs:
-            raise ValueError("FP7 requires cited requested parts from the query")
-        if "context.text" not in refs or not (
-            cited("generation.answer") or cited("generation.manifest")
-        ):
-            raise ValueError("FP4/FP7 require context facts and the observed generated answer")
-    elif code in ("FP5", "FP6"):
-        if not (
-            ("query" in refs or "generation.instructions" in refs)
-            and (cited("generation.answer") or cited("generation.manifest"))
-        ):
-            raise ValueError("FP5/FP6 require request constraints and the generated answer")
-
-
-_JSON_INSTRUCTION = re.compile(
-    r'(?:return|respond with|output) only (?:valid )?JSON'
-    r'(?: with a single key "([^"\n]+)")?\.?', re.IGNORECASE
-)
-
-
-def _reject_json_constant(value):
-    raise ValueError(f"{value} is not valid JSON")
-
-
-def _object_without_duplicate_keys(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("JSON object contains duplicate keys")
-    return result
-
-
-def _observed_check(category, stage, rationale, artifacts, *refs):
-    row = {
-        **_unknown(category, rationale),
-        "status": "fault" if stage else "clear",
-        "stage": stage,
-        "confidence": 1.0,
-        "evidence": [{"artifact_id": ref, "quote": artifacts[ref]["text"]} for ref in refs],
-    }
-    if stage:
-        _citations(row["evidence"], artifacts)
-        _boundaries(row, set(refs), artifacts)
-    return row
-
-
-def _deterministic_checks(artifacts):
-    checks = {}
-    if "corpus.source_membership" in artifacts:
-        checks["FP1"] = _observed_check(
-            "FP1", "corpus", "The explicitly requested source is absent from the complete "
-            "source-scoped corpus snapshot.",
-            artifacts, "query", "corpus.manifest", "corpus.source_membership",
-        )
-    if "generation.answer" not in artifacts:
-        return checks
-    for ref in ("generation.instructions", "query"):
-        for line in artifacts.get(ref, {}).get("text", "").splitlines():
-            match = _JSON_INSTRUCTION.fullmatch(line.strip())
-            if match:
-                break
-        else:
-            continue
-        break
-    else:
-        return checks
-    answer = artifacts["generation.answer"]["text"]
-    key = match[1]
-    try:
-        value = json.loads(
-            answer, parse_constant=_reject_json_constant,
-            object_pairs_hook=_object_without_duplicate_keys,
-        )
-        valid = key is None or isinstance(value, dict) and set(value) == {key}
-    except (ValueError, RecursionError):
-        valid = False
-    checks["FP5"] = _observed_check(
-        "FP5", None if valid else "generation",
-        "The response satisfies the explicit JSON-only constraint." if valid
-        else "The response violates the explicit JSON-only constraint.",
-        artifacts, ref, "generation.answer" if answer.strip() else "generation.manifest",
-    )
-    return checks
-
-
-def validate_assessment(raw, artifacts, threshold):
-    """Strictly validate all seven rows, then downgrade unsupported claims to unknown."""
-    if not isinstance(raw, dict) or set(raw) != {
-        "failure_category",
-        "primary_fault_stage",
-        "confidence",
-        "reason",
-        "evaluations",
-    }:
-        raise ValueError("judge response has an invalid top-level schema")
-    if (
-        raw["failure_category"] not in (*BY_CODE, "NONE", "ABSTAIN")
-        or raw["primary_fault_stage"] not in (*STAGES, None)
-        or not _number(raw["confidence"])
-        or not isinstance(raw["reason"], str)
-        or not raw["reason"].strip()
-    ):
-        raise ValueError("invalid judge summary")
-    rows = raw["evaluations"]
-    if (
-        not isinstance(rows, list)
-        or len(rows) != 7
-        or any(not isinstance(row, dict) for row in rows)
-        or sorted(row.get("category", "") for row in rows) != sorted(BY_CODE)
-    ):
-        raise ValueError("judge must evaluate FP1-FP7 exactly once")
-    validated = []
-    required = {
-        "category",
-        "status",
-        "stage",
-        "confidence",
-        "rationale",
-        "evidence",
-        "contributing_stages",
-    }
-    for row in sorted(rows, key=lambda row: row["category"]):
-        try:
-            if (
-                set(row) != required
-                or row["status"] not in ("fault", "clear", "unknown", "not_applicable")
-                or row["stage"] not in (*STAGES, None)
-                or not _number(row["confidence"])
-                or not isinstance(row["rationale"], str)
-                or not row["rationale"].strip()
-                or not isinstance(row["contributing_stages"], list)
-            ):
-                raise ValueError("invalid category assessment schema")
-            if row["status"] == "unknown":
-                validated.append(_unknown(row["category"], row["rationale"]))
-                continue
-            evidence = _citations(row["evidence"], artifacts)
-            refs = {citation["artifact_id"] for citation in evidence}
-            # Clear/not-applicable must not turn unobserved boundaries into successes.
-            code = row["category"]
-            if code in ("FP2", "FP3") and "retrieval.manifest" not in artifacts:
-                raise ValueError("retrieval was not observed")
-            if code in ("FP3", "FP4", "FP7") and "context.text" not in artifacts:
-                raise ValueError("the actual generation context was not observed")
-            if code in ("FP4", "FP7") and "generation.answer" not in artifacts:
-                raise ValueError("the generated answer was not observed")
-            if (
-                code in ("FP5", "FP6")
-                and row["status"] != "not_applicable"
-                and "generation.answer" not in artifacts
-            ):
-                raise ValueError("the generated answer was not observed")
-
-            if (
-                code == "FP1"
-                and row["status"] == "clear"
-                and not any(
-                    ref == "context.text" or ref.startswith("corpus.document.") for ref in refs
-                )
-            ):
-                raise ValueError("clearing FP1 requires cited available source facts")
-            if min(raw["confidence"], row["confidence"]) < threshold:
-                raise ValueError("assessment is below the configured confidence threshold")
-            if row["status"] == "fault":
-                _boundaries(row, refs, artifacts)
-            elif row["stage"] is not None or row["contributing_stages"]:
-                raise ValueError("non-fault assessments cannot blame stages")
-            contributors = []
-            for contributor in row["contributing_stages"]:
-                if (
-                    not isinstance(contributor, dict)
-                    or set(contributor) != {"stage", "rationale", "evidence"}
-                    or contributor["stage"] not in STAGES
-                    or contributor["stage"] == row["stage"]
-                    or not isinstance(contributor["rationale"], str)
-                    or not contributor["rationale"].strip()
-                ):
-                    raise ValueError("invalid contributor attribution")
-                contributor_evidence = _citations(contributor["evidence"], artifacts)
-                if not any(
-                    artifacts[citation["artifact_id"]]["stage"] == contributor["stage"]
-                    and artifacts[citation["artifact_id"]]["kind"] != "query"
-                    for citation in contributor_evidence
-                ):
-                    raise ValueError("contributor lacks evidence from its own stage")
-                contributors.append({**contributor, "evidence": contributor_evidence})
-            validated.append({
-                **row,
-                "confidence": min(raw["confidence"], row["confidence"]),
-                "evidence": evidence,
-                "contributing_stages": contributors,
-            })
-        except ValueError as error:
-            validated.append(
-                _unknown(row["category"], f"Abstained: {error}. {row.get('rationale', '')}")
-            )
-    return validated
-
-
 class DiagnosticEngine:
     """Public entry point for saved traces from arbitrary RAG systems."""
 
@@ -652,214 +308,39 @@ class DiagnosticEngine:
         run_id: str | None = None,
         pipeline: dict | None = None,
         run: RunRecord | None = None,
-    ) -> Verdict:
-        if self.config.assessment_mode == "stage":
-            from rag_diagnostic.stage_diagnosis import diagnose_stages
-            return diagnose_stages(self, trace, run_id, pipeline, run)
-        if pipeline is None:
-            pipeline = (
-                trace.get("pipeline", {"adapter": "captured_trace"})
-                if isinstance(trace, dict)
-                else {"adapter": "captured_trace"}
-            )
-
-        class Description:
-            def describe(self):
-                return pipeline
-
-        run = run or RunRecord.capture(self.config, Description())
-        try:
-            if not isinstance(pipeline, dict):
-                raise ValueError("pipeline metadata must be an object")
-            _reject_oracles(pipeline)
-            original_artifacts = trace_artifacts(trace)
-            view = self._judge_view(trace)
-            artifacts = original_artifacts if view is trace else trace_artifacts(view)
-            source = hashlib.sha256()
-            root = Path(__file__).parent.parent
-            for path in sorted(root.rglob("*.py")):
-                source.update(str(path.relative_to(root)).encode())
-                source.update(path.read_bytes())
-            payload = {
-                "artifacts": artifacts,
-                "pipeline": pipeline,
-                "paper": PAPER_URL,
-                "code_revision": run.code_revision,
-                "source_sha256": source.hexdigest(),
-                "config": self.config.to_dict(),
-            }
-            encoded = json.dumps(payload, sort_keys=True, allow_nan=False)
-            fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
-            observations = {
-                "input_fingerprint": fingerprint,
-                "judge": self.judge.describe(),
-                "input": payload,
-                "trace": trace,
-            }
-            rows = [_unknown(c.code, "Judge has not established a verdict.") for c in CATEGORIES]
-            raw, reason = None, ""
-            if len(encoded) > self.config.max_judge_input_chars:
-                reason = (
-                    "Trace exceeds max_judge_input_chars; no artifacts were silently truncated."
-                )
-            else:
-                response = self.judge.evaluate_trace(payload)
-                observations["judge_response"] = asdict(response)
-                try:
-                    if response.completion_status != "completed":
-                        raise ValueError("judge response was refused or incomplete")
-                    raw = json.loads(response.raw_output)
-                    rows = validate_assessment(raw, artifacts, self.config.abstain_below)
-                    reason = raw["reason"]
-                except (ValueError, TypeError, KeyError) as error:
-                    reason = f"Abstained: invalid or insufficient judge response ({error})."
-                else:
-                    self._repair_evidence(raw, rows, payload, observations)
-            checks = _deterministic_checks(artifacts)
-            rows = [checks.get(row["category"], row) for row in rows]
-            faults = [row for row in rows if row["status"] == "fault"]
-            unknown = tuple(row["category"] for row in rows if row["status"] == "unknown")
-            primary = next(
-                (
-                    row
-                    for row in faults
-                    if raw
-                    and row["category"] == raw["failure_category"]
-                    and row["stage"] == raw["primary_fault_stage"]
-                ),
-                None,
-            )
-            verified = next((row for row in faults if row["category"] in checks), None)
-            if verified is not None:
-                primary = verified
-                reason = verified["rationale"]
-            elif faults and primary is None:
-                reason += (
-                    " Primary summary normalized to the first supported category; "
-                    "the LLM's primary selection did not survive evidence validation."
-                )
-            primary = primary or (faults[0] if faults else None)
-            stages = {row["stage"] for row in faults}
-            stages.update(c["stage"] for row in faults for c in row["contributing_stages"])
-            ordered_stages = tuple(stage for stage in STAGES if stage in stages)
-            status = "diagnosed" if faults else "abstained" if unknown else "no_failure"
-            evidence = [
-                {
-                    "category": row["category"],
-                    "stage": row["stage"],
-                    "rationale": row["rationale"],
-                    **citation,
-                }
-                for row in faults
-                for citation in row["evidence"]
-            ]
-            verdict = Verdict(
-                run_id=run_id or str(trace.get("run_id", fingerprint[:12])),
-                query=trace["query"],
-                status=status,
-                primary_fault_stage=primary["stage"] if primary else None,
-                failure_category=primary["category"]
-                if primary
-                else "ABSTAIN"
-                if unknown
-                else "NONE",
-                confidence=min((row["confidence"] for row in faults), default=0.0)
-                if unknown or faults
-                else min(row["confidence"] for row in rows),
-                contributing_stages=tuple(
-                    stage for stage in ordered_stages if not primary or stage != primary["stage"]
-                ),
-                stages=ordered_stages,
-                failure_categories=tuple(row["category"] for row in faults),
-                evidence=evidence,
-                evaluations=rows,
-                unresolved_categories=unknown,
-                attribution_complete=not unknown,
-                answer=trace.get("final_answer", trace.get("answer", "")),
-                explanation=[reason],
-                observations=observations,
-                operational_failures=[
-                    {"stage": name, "error": stage.get("error")}
-                    for name, stage in trace.get("stages", {}).items()
-                    if stage.get("status") == "failed"
-                ],
-                run=run,
-            )
-            append_jsonl(Path(self.config.runs_dir) / "diagnoses.jsonl", verdict.to_dict())
-            return verdict
-        except Exception as error:
-            self.record_error(trace, run, error, run_id)
-            raise
-
-    def _repair_evidence(self, raw, rows, payload, observations):
-        """Repair one rejected FP3 or FP4 fault assessment without changing its attribution."""
-        repairable = (
-            "Abstained: citation ", "Abstained: invalid citation ",
-            "Abstained: non-unknown evaluations require artifact citations",
-            "Abstained: FP4/FP7 require context facts and the observed generated answer",
-            "Abstained: FP3 requires citing a chunk omitted at the context boundary",
-            "Abstained: invalid contributor attribution",
-        )
-        artifacts = payload["artifacts"]
-        original = {row["category"]: row for row in raw["evaluations"]}
-        candidates = [
-            row for row in rows
-            if row["status"] == "unknown"
-            and row["rationale"].startswith(repairable)
-            and original[row["category"]]["status"] == "fault"
-            and (
-                row["category"] == "FP3"
-                and original["FP3"]["stage"] == "context_assembly"
-                and artifacts.get("context.omissions", {}).get("omitted_chunks")
-                or row["category"] == "FP4"
-                and original["FP4"]["stage"] == "generation"
-                and {"context.text", "generation.answer"} <= artifacts.keys()
-            )
-        ]
-        if not candidates:
-            return
-        invalid = min(candidates, key=lambda row: row["category"] != raw["failure_category"])
-        category = invalid["category"]
-        candidate = original[category]
-        repair_payload = {
-            **payload,
-            "citation_repair": {
-                "category": category, "rationale": candidate["rationale"],
-                "validation_failure": invalid["rationale"],
-            },
-        }
-        if len(json.dumps(repair_payload, sort_keys=True)) > self.config.max_judge_input_chars:
-            return
-        try:
-            response = self.judge.evaluate_trace(repair_payload)
-            observations["citation_repair"] = asdict(response)
-            if response.completion_status != "completed":
-                return
-            repair = json.loads(response.raw_output)
-            replacement = next(
-                row for row in repair["evaluations"]
-                if row["category"] == category and row["status"] == "fault"
-                and row["stage"] == candidate["stage"]
-            )
-            repaired = {**candidate, "evidence": replacement["evidence"]}
-            if category == "FP3":
-                repaired["contributing_stages"] = replacement["contributing_stages"]
-            updated = {
-                **raw,
-                "evaluations": [
-                    repaired if row is candidate else row for row in raw["evaluations"]
-                ],
-            }
-            result = next(
-                row for row in validate_assessment(updated, artifacts, self.config.abstain_below)
-                if row["category"] == category
-            )
-            if result["status"] == "fault":
-                rows[rows.index(invalid)] = result
-        except (GeminiAPIError, ValueError, TypeError, KeyError, StopIteration) as error:
-            observations["citation_repair_error"] = type(error).__name__
+    ) -> StageVerdict:
+        return diagnose_stages(self, trace, run_id, pipeline, run)
 
     def _judge_view(self, trace):
+        # Corpus spans and the envelope may carry the same snapshot. Bound it once
+        # and use the same view at both boundaries; never leave an unbounded alias.
+        stages = trace.get("stages", {})
+        corpus_stage = stages.get("corpus", {})
+        stage_corpus = corpus_stage.get("output_data")
+        corpus = trace.get("corpus", stage_corpus)
+        same_snapshot = isinstance(stage_corpus, dict) and stage_corpus == corpus
+        separate_snapshot = isinstance(stage_corpus, dict) and not same_snapshot
+        budget = self.config.corpus_budget_chars
+        if separate_snapshot:
+            # Distinct snapshots must not be silently substituted for each other.
+            budget //= 2
+        view = self._bounded_judge_view(
+            {**trace, **({"corpus": corpus} if corpus is not None else {})}, budget
+        )
+        if isinstance(stage_corpus, dict):
+            bounded_corpus = view["corpus"] if same_snapshot else self._bounded_judge_view(
+                {"corpus": stage_corpus, "stages": {}}, budget
+            )["corpus"]
+            view = {
+                **view,
+                "stages": {
+                    **view.get("stages", {}),
+                    "corpus": {**corpus_stage, "output_data": bounded_corpus},
+                },
+            }
+        return view
+
+    def _bounded_judge_view(self, trace, budget):
         """Bound only corpus text sent to the LLM; preserve full original trace in the report.
 
         Source selection is inspection scoping, never a correctness or fault decision.
@@ -871,7 +352,7 @@ class DiagnosticEngine:
             isinstance(stages.get(name, {}).get("output_data"), list)
             for name in ("parsing", "chunking")
         )
-        text_budget = max(1, self.config.corpus_budget_chars // views)
+        text_budget = budget // views
         retrieved = stages.get("retrieval", {}).get("output_data", trace.get("candidates", []))
         relevant = [*retrieved, *trace.get("deep_retrieval", [])]
         doc_ids = {row.get("doc_id") for row in relevant}

@@ -27,12 +27,21 @@ from opentelemetry.trace import Span, Status, StatusCode
 
 TELEMETRY_VERSION = "1.0"
 DEFAULT_SERVICE_NAME = "reference-rag"
+MAX_EVIDENCE_BYTES = 256_000
 
 tracer = trace.get_tracer("rag_pipeline")
 
 
 def capture_content() -> bool:
     return os.getenv("RAG_TRACE_CONTENT", "").strip().lower() in {"1", "true", "yes"}
+
+
+def inspection_note(message: str) -> None:
+    """Expose unavailable evidence without representing it as a pipeline fault."""
+    span = trace.get_current_span()
+    existing = getattr(span, "attributes", {}) or {}
+    notes = existing.get("rag.inspection_errors", ())
+    span.set_attribute("rag.inspection_errors", [*notes, message])
 
 
 def setup_tracing() -> Any:
@@ -125,9 +134,23 @@ class StageSpan:
     def __init__(self, span: Span):
         self.span = span
 
-    def output(self, value: Any) -> None:
+    def input(self, value: Any) -> None:
         if capture_content():
-            self.span.set_attribute("rag.stage.output_json", _json(value))
+            encoded = _json(value)
+            if len(encoded.encode("utf-8")) <= MAX_EVIDENCE_BYTES:
+                self.span.set_attribute("rag.stage.input_json", encoded)
+            else:
+                inspection_note("Stage input evidence omitted: exceeds 256000-byte export limit.")
+
+    def output(self, value: Any, *, complete: bool | None = None) -> None:
+        if capture_content():
+            encoded = _json(value)
+            if len(encoded.encode("utf-8")) <= MAX_EVIDENCE_BYTES:
+                self.span.set_attribute("rag.stage.output_json", encoded)
+                if complete is not None:
+                    self.span.set_attribute("rag.stage.complete", complete)
+            else:
+                inspection_note("Stage output evidence omitted: exceeds 256000-byte export limit.")
 
 
 class ExecutionSpan:
@@ -165,18 +188,26 @@ def execution_span(query: str, flag_reason: str | None = None) -> Iterator[Execu
 
 
 @contextmanager
-def stage_span(stage: str, *, k: int | None = None, input_data: Any = None) -> Iterator[StageSpan]:
+def stage_span(
+    stage: str, *, k: int | None = None, input_data: Any = None,
+    recorded_at: str | None = None, index_run_id: str | None = None,
+) -> Iterator[StageSpan]:
     """A child span for one logical stage, tagged with ``rag.stage``."""
     with tracer.start_as_current_span(
         f"rag.{stage}", record_exception=False, set_status_on_exception=False
     ) as span:
         span.set_attribute("rag.stage", stage)
+        if recorded_at:
+            span.set_attribute("rag.stage.recorded_at", recorded_at)
+        if index_run_id:
+            span.set_attribute("rag.stage.index_run_id", index_run_id)
         if k is not None:
             span.set_attribute("rag.stage.k", k)
-        if input_data is not None and capture_content():
-            span.set_attribute("rag.stage.input_json", _json(input_data))
+        stage = StageSpan(span)
+        if input_data is not None:
+            stage.input(input_data)
         try:
-            yield StageSpan(span)
+            yield stage
         except BaseException as error:
             span.set_attribute("rag.stage.status", "failed")
             _mark_failed(span, error)

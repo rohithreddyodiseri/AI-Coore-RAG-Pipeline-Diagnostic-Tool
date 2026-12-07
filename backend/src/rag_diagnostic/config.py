@@ -13,7 +13,6 @@ from gemini_client import DEFAULT_MODEL
 
 @dataclass(frozen=True)
 class DiagnosticConfig:
-    assessment_mode: str = "stage"
     deep_k: int = 20
     abstain_below: float = 0.7
     judge: str = "llm"
@@ -23,17 +22,11 @@ class DiagnosticConfig:
     inspect_corpus: bool = True
     corpus_budget_chars: int = 40000
     judge_cache: str = "runs/judge_cache.json"
-    held_out_fraction: float = 0.3
-    split_seed: str = "fall-2026"
     runs_dir: str = "runs"
 
     def __post_init__(self):
-        if self.assessment_mode not in ("stage", "legacy_fp"):
-            raise ValueError("assessment_mode must be stage or legacy_fp")
-        for key in ("abstain_below", "held_out_fraction"):
-            value = getattr(self, key)
-            if type(value) not in (int, float) or not 0 < value <= 1:
-                raise ValueError(f"{key} must be in (0, 1]")
+        if type(self.abstain_below) not in (int, float) or not 0 < self.abstain_below <= 1:
+            raise ValueError("abstain_below must be in (0, 1]")
         for key in (
             "deep_k",
             "judge_max_output_tokens",

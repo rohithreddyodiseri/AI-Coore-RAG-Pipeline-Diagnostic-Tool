@@ -67,7 +67,10 @@ CRITERIA = {
         "Explicit output constraint violated by response; validate machine-readable "
         "constraints in code."
     ),
-    "SPECIFICITY_MISMATCH": "Response detail conflicts with explicit, unambiguous query scope.",
+    "SPECIFICITY_MISMATCH": (
+        "Accurate and materially complete content conflicts with an explicit requirement "
+        "for the level or scope of detail."
+    ),
     "UNCLASSIFIED_OPERATIONAL_FAILURE": (
         "Observed stage exception outside known mechanisms; preserve actual stage, "
         "never infer from absent telemetry."
@@ -100,7 +103,10 @@ OUTPUT_SCHEMA = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "properties": ROW_PROPERTIES,
+                "properties": {
+                    **ROW_PROPERTIES,
+                    "delivered_fact": {"type": ["string", "null"]},
+                },
                 "required": list(ROW_PROPERTIES),
             },
         }
@@ -130,10 +136,29 @@ positive citations proving it is clear. contradicting_evidence contains evidence
 AGAINST that conclusion, not merely evidence against the existence of a fault.
 Absence of a budget decision does not prove token-budget exclusion. An unspecified
 selection reason is UNKNOWN. Missing delivered facts mean extraction UNKNOWN, not FAULT.
+Boundary entries and nested fields may reference another artifact via {"artifact_id": ID}.
+Resolve these references to inspect the recorded value. An artifact with text_ref shares
+the exact text/spans of that artifact, including the same zero-based span IDs; cite the
+artifact ID belonging to the stage you are assessing. References do not establish
+stage completeness. Shortened source views remain incomplete.
+The comparison.* artifacts report exact differences calculated from observed boundaries.
+A completed stage may still have lost evidence. Assess the query relevance of each
+recorded difference before making a causal claim. Use the listed affected chunk or
+source artifact when explaining an upstream fault. No difference can be inferred when
+the required comparison is unavailable.
+For an INCORRECT_EVIDENCE_EXTRACTION or PARTIAL_EVIDENCE_EXTRACTION FAULT, include
+delivered_fact with the shortest verbatim passage containing the specific fact that the
+answer misread or omitted. Use a passage in a cited generation.delivered_context span,
+cite the query, and explain which requested information it supports. If that particular
+fact was removed upstream or never reached the model, leave the extraction fault UNKNOWN.
+Count an omitted fact under partial extraction when other requested facts were answered.
+Use specificity mismatch for a materially complete factual answer whose detail conflicts
+with an explicit granularity or scope requirement. Output format refers to representation
+such as JSON or a table. Assess independent issues separately.
 
 Required citation IDs (include each boundary plus the relevant factual passage):
 MISSING_SOURCE_INFORMATION: query, corpus.manifest and inspected source facts when available.
-EXTRACTION_LOSS: corpus.document.* and boundary.parsing.
+EXTRACTION_LOSS: corpus.document.* and boundary.parsing. Use comparison.extraction.* when present.
 CHUNK_FRAGMENTATION: boundary.parsing, boundary.chunking, and at least two neighboring
 chunking.chunk.* artifacts; explain the query-relevant relationship broken at the split.
 EMBEDDING_MISMATCH: boundary.document_embedding and boundary.query_embedding.
@@ -142,10 +167,10 @@ TOP_K_EXCLUSION: retrieval.manifest and the relevant unselected deep.chunk.*.
 RERANKING_DEGRADATION: retrieval.manifest, relevant retrieval.chunk.* and reranking.manifest.
 SIMILARITY_CUTOFF_EXCLUSION / TOKEN_BUDGET_EXCLUSION: boundary.selection and the
 actual excluded retrieval.chunk.* or reranking.chunk.* with the matching ID.
-CONTEXT_TRUNCATION: boundary.context_assembly with pre/post text.
+CONTEXT_TRUNCATION: comparison.truncation and boundary.context_assembly with pre/post text.
 CONTEXT_DELIVERY_LOSS: context.text, boundary.generation, generation.delivered_context
 (or generation.delivery_manifest for an observed empty delivered context).
-INCORRECT_EVIDENCE_EXTRACTION: generation.delivered_context, generation.answer,
+INCORRECT_EVIDENCE_EXTRACTION: query, generation.delivered_context, generation.answer,
 and boundary.generation.
 PARTIAL_EVIDENCE_EXTRACTION: query plus the same three generation artifacts.
 OUTPUT_FORMAT_VIOLATION / SPECIFICITY_MISMATCH: query or generation.instructions,

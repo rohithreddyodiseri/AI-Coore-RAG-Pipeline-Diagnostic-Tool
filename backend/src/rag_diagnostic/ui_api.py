@@ -14,9 +14,16 @@ from google.protobuf import json_format
 from opentelemetry.proto.resource.v1.resource_pb2 import Resource
 from opentelemetry.proto.trace.v1.trace_pb2 import Span
 
+from rag_diagnostic.mechanisms import FAILURE_TAXONOMY
 from rag_diagnostic.otlp_normalizer import attribute_values, normalize_execution
 
 EXECUTION_ID = re.compile(r"[0-9a-f]{32}_[0-9a-f]{32}_[0-9a-f]{16}")
+DIAGNOSTIC_STAGE_ALIASES = {
+    "parsing": "normalization",
+    "document_embedding": "embedding",
+    "query_embedding": "embedding",
+    "context_assembly": "context",
+}
 
 
 def timestamp(nanos):
@@ -218,7 +225,12 @@ class UIReadModel:
             "reason": "Replay is not exposed by the telemetry server.",
             "supported_overrides": [],
         }
-        diagnosis = self.diagnosis(row)
+        stage_artifacts = defaultdict(list)
+        stage_nodes = defaultdict(list)
+        for node in nodes:
+            stage = DIAGNOSTIC_STAGE_ALIASES.get(node["stage"], node["stage"])
+            stage_nodes[stage].append(node["node_id"])
+            stage_artifacts[stage].extend(node["artifact_ids"])
         if row["result"]:
             report = json.loads(row["result"])
             for key, value in report["observations"]["input"]["artifacts"].items():
@@ -235,11 +247,28 @@ class UIReadModel:
                 }:
                     kind = "other"
                 artifact(key, kind, value["text"])
+                stage = value["stage"]
+                if key not in execution_artifacts:
+                    stage_artifacts[DIAGNOSTIC_STAGE_ALIASES.get(stage, stage)].append(key)
+        diagnostic_stages = [
+            {
+                "stage": stage,
+                "label": {"corpus": "Corpus availability", "indexing": "Storage / indexing"}.get(
+                    stage, stage.capitalize()
+                ),
+                "mechanisms": mechanisms,
+                "observation_node_ids": stage_nodes[stage],
+                "artifact_ids": list(dict.fromkeys(stage_artifacts[stage])),
+            }
+            for stage, mechanisms in FAILURE_TAXONOMY.items()
+            if stage != "operational"
+        ]
         return {
             "execution": self.execution(row),
             "graph": {"nodes": nodes, "edges": edges},
+            "diagnostic_stages": diagnostic_stages,
             "execution_artifact_ids": execution_artifacts,
-            "latest_live_diagnosis": diagnosis,
+            "latest_live_diagnosis": self.diagnosis(row),
             "replay_capabilities": {"judge_only": unavailable, "pipeline_what_if": unavailable},
         }, artifacts
 
@@ -306,5 +335,4 @@ class UIReadModel:
                 if "app_id" not in filters or filters["app_id"] == app["app_id"]
             ],
             "latency_bottlenecks": latency([row for row, _ in selected]),
-            "primary_category_counts": dict.fromkeys([f"FP{i}" for i in range(1, 8)], 0),
         }

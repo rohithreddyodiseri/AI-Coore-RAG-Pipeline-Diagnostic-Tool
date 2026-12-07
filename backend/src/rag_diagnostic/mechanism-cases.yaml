@@ -1,0 +1,131 @@
+version: 1
+# One single-fault case for every mechanism × scenario pair. The runner
+# materializes the trace and keeps the fault labels in ground_truth.json.
+mechanisms:
+  - MISSING_SOURCE_INFORMATION
+  - EXTRACTION_LOSS
+  - CHUNK_FRAGMENTATION
+  - EMBEDDING_MISMATCH
+  - INDEXING_FAILURE
+  - TOP_K_EXCLUSION
+  - RERANKING_DEGRADATION
+  - SIMILARITY_CUTOFF_EXCLUSION
+  - TOKEN_BUDGET_EXCLUSION
+  - CONTEXT_TRUNCATION
+  - CONTEXT_DELIVERY_LOSS
+  - INCORRECT_EVIDENCE_EXTRACTION
+  - PARTIAL_EVIDENCE_EXTRACTION
+  - OUTPUT_FORMAT_VIOLATION
+  - SPECIFICITY_MISMATCH
+  - UNCLASSIFIED_OPERATIONAL_FAILURE
+
+scenarios:
+  - id: aster-retrieval
+    query: Which methods improved retrieval in Aster, and what generalization limitation remained?
+    fact: The Aster study improved retrieval using hybrid search and a cross-encoder reranker.
+    limitation: The method worked on observed domains but failed to generalize to unseen domains.
+    distractor: The archive stores monthly publication dates.
+    incorrect_answer: Aster used only keyword search and generalized to every unseen domain.
+    specific_query: Name the two retrieval methods used in Aster. Omit generalization details.
+
+  - id: cold-chain
+    query: What temperature range is required for the shipment, and what happens after a sustained excursion?
+    fact: The courier must keep this shipment between 2 and 8 degrees Celsius.
+    limitation: Brief excursions are logged for review but excursions longer than 30 minutes require quarantine.
+    distractor: Shipping labels are printed on the north loading dock.
+    incorrect_answer: Store it between 10 and 15 degrees Celsius and release it after any excursion.
+    specific_query: Give the shipment temperature range in Celsius. Omit excursion and quarantine procedures.
+    embedding_field: revision
+    embedding_value: r2
+    format_variant: extra_key
+
+  - id: municipal-water
+    query: How often does the plant sample the east intake, and when must it switch to manual sampling?
+    fact: The east intake takes an automated sample every 15 minutes.
+    limitation: The automatic sampler runs continuously but it must be replaced by manual sampling when its pump alarm triggers.
+    distractor: The west service entrance is opened at six each morning.
+    incorrect_answer: The east intake samples hourly and the pump alarm never changes the procedure.
+    specific_query: State the automated sampling interval for the east intake in minutes. Omit the manual sampling policy.
+    embedding_field: dimension
+    embedding_value: 3
+    format_variant: prose
+
+  - id: transit-fares
+    query: How long is a transfer valid downtown, and which route is excluded?
+    fact: The downtown transfer window is 90 minutes from the first tap.
+    limitation: Most connecting routes accept the transfer but the airport express requires a separate ticket.
+    distractor: Downtown bus stops use blue signs with white lettering.
+    incorrect_answer: A transfer lasts 30 minutes and includes the airport express.
+    specific_query: Give the downtown transfer window in minutes and the event that starts it. Omit route exceptions.
+    embedding_field: preprocessing
+    embedding_value: lowercased
+    format_variant: array
+
+  - id: invoice-approval
+    query: Who can approve ordinary invoices, and which purchases need additional approval?
+    fact: Department managers can approve ordinary invoices up to 2,500 dollars.
+    limitation: Ordinary invoices use that delegation but capital purchases also require controller approval.
+    distractor: Invoices are archived under the supplier's legal name.
+    incorrect_answer: Only the controller can approve ordinary invoices, and capital purchases need no additional approval.
+    specific_query: State the delegated approval cap for ordinary invoices and who may approve them. Omit capital purchases.
+    embedding_value: encoder-invoices
+    format_variant: extra_key
+
+  - id: data-retention
+    query: How long are routine access logs retained, and what exception extends that period?
+    fact: Routine access logs are deleted after 60 days.
+    limitation: The standard deletion job runs nightly but logs subject to an active legal hold must be preserved until release.
+    distractor: The access dashboard uses UTC timestamps.
+    incorrect_answer: Access logs are deleted after seven days even during an active legal hold.
+    specific_query: State the routine retention period in days. Omit the deletion schedule and legal hold exceptions.
+    embedding_field: revision
+    embedding_value: r3
+    format_variant: prose
+
+  - id: solar-controller
+    query: At what battery voltage does the controller disconnect the load, and when does it reconnect?
+    fact: The controller disconnects the load when battery voltage drops below 11.4 volts.
+    limitation: The load stays off briefly after voltage recovers but it reconnects only after voltage remains above 12.2 volts for two minutes.
+    distractor: The controller is mounted with four stainless steel screws.
+    incorrect_answer: It disconnects above 13 volts and reconnects immediately at 11 volts.
+    specific_query: Give the low-voltage disconnect threshold with units. Omit reconnection details.
+    embedding_field: dimension
+    embedding_value: 4
+    format_variant: array
+
+  - id: grant-eligibility
+    query: What is the standard eligibility threshold, and which applicants have a different rule?
+    fact: Standard applicants must have at least 12 months of operating history.
+    limitation: Established organizations must meet the threshold but new cooperatives may substitute a letter from a sponsoring organization.
+    distractor: Applications open on the first business day of May.
+    incorrect_answer: All applicants must have six months of history and sponsorship letters are never accepted.
+    specific_query: Give the operating history requirement for standard applicants in months. Omit exceptions for cooperatives.
+    embedding_field: preprocessing
+    embedding_value: unicode-nfkc
+
+  - id: museum-lending
+    query: What humidity range is required for a loan, and which objects require a narrower range?
+    fact: The gallery must maintain relative humidity between 45 and 55 percent for standard loans.
+    limitation: Most objects follow the standard range but parchment loans require 48 to 52 percent.
+    distractor: Crates arrive through the south entrance before noon.
+    incorrect_answer: Every object uses 30 to 70 percent relative humidity.
+    specific_query: State both relative humidity bounds for standard loans. Omit rules for specific materials.
+    embedding_value: encoder-collections
+    format_variant: prose
+
+  - id: irrigation
+    query: When are sprinkler zones allowed to run, and which irrigation type may run later?
+    fact: Sprinkler zones must run between 4 and 7 a.m.
+    limitation: Overhead sprinklers stop at the morning cutoff but subsurface drip irrigation may run until 11 a.m.
+    distractor: The grounds team stores replacement valves in shed three.
+    incorrect_answer: All sprinkler and drip zones can run until midnight.
+    specific_query: Give the allowed start and end times for sprinkler zones. Omit drip irrigation rules.
+    embedding_field: dimension
+    embedding_value: 5
+    format_variant: extra_key
+
+# These existing checks are additional to the ten cases per mechanism.
+supplemental:
+  embedding_and_format: aster-retrieval
+  compliant_format: aster-retrieval
+  withheld_deep_retrieval: aster-retrieval

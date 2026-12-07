@@ -32,7 +32,14 @@ def capture(server, *, flagged=True, content=True, answer="Not JSON"):
         attrs.update({"rag.query.text": "Return only valid JSON.", "rag.answer.text": answer})
     root = span(1, name="rag.query", parent=0, attrs=attrs)
     root.attributes.add(key="rag.failure.flagged").value.bool_value = flagged
-    assert export(server, span_request("reference-rag", [root]), app_token(package))[0] == 200
+    root.attributes.add(key="rag.stages.not_used").value.array_value.values.add(
+        string_value="reranking"
+    )
+    embedding = span(2, attrs={"rag.stage": "query_embedding", "rag.stage.status": "completed"})
+    assert (
+        export(server, span_request("reference-rag", [root, embedding]), app_token(package))[0]
+        == 200
+    )
     assert server.store.publish_one()
     row = server.ui.records("first")[0]
     return server.ui.execution(row)["execution_id"]
@@ -65,8 +72,16 @@ def test_flagged_execution_is_backfilled_diagnosed_and_durable(tmp_path):
         assert detail["execution"]["diagnosis_state"] == "completed"
         assert run["verdict"]["mechanism"] == "OUTPUT_FORMAT_VIOLATION"
         assert run["verdict"]["primary_stage"] == "generation"
-        assert run["verdict"]["category"] is None
         assert run["verdict"]["confidence"] == 1.0
+        stages = {stage["stage"]: stage for stage in detail["diagnostic_stages"]}
+        nodes = {node["node_id"]: node for node in detail["graph"]["nodes"]}
+        (embedding_id,) = stages["embedding"]["observation_node_ids"]
+        assert nodes[embedding_id]["stage"] == "query_embedding"
+        assert "boundary.query_embedding" in stages["embedding"]["artifact_ids"]
+        (reranking_id,) = stages["reranking"]["observation_node_ids"]
+        assert nodes[reranking_id]["status"] == "not_used"
+        assert stages["generation"]["observation_node_ids"] == []
+        assert "generation.answer" in stages["generation"]["artifact_ids"]
         for finding in run["verdict"]["evidence_trail"]:
             for citation in finding["citations"]:
                 artifact = artifacts[citation["artifact_id"]]

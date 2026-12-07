@@ -123,6 +123,7 @@ reranking results.
 
 | Stage              | Captured evidence                                                                            |
 | ------------------ | -------------------------------------------------------------------------------------------- |
+| Corpus             | Original source snapshot and its declared completeness, recorded during indexing.           |
 | Parsing            | Parsed document/section text with source metadata, recorded during indexing.                 |
 | Chunking           | Actual stable chunk IDs, source IDs, text, section/chunk metadata.                           |
 | Document embedding | Chunk-to-vector mapping and configured embedding model.                                      |
@@ -130,6 +131,7 @@ reranking results.
 | Query embedding    | Actual model input and the query vector used for retrieval.                                  |
 | Retrieval          | Requested cutoff and returned chunk IDs, text, source metadata, ranks and similarity scores. |
 | Reranking          | Actual reordered outputs, or an explicit unused stage.                                       |
+| Selection          | Candidate IDs, selected IDs, and recorded exclusion decisions.                               |
 | Context assembly   | Selected chunk IDs and exact model context text.                                             |
 | Generation         | Actual prompt, system instructions, model, temperature, and response.                        |
 
@@ -156,6 +158,16 @@ for historical evidence. Existing indexes built before telemetry was enabled
 still support query diagnosis, but their unrecorded upstream evidence stays unknown.
 A later deliberate index build will produce the additional artifacts. Ingestion
 never resets or rebuilds the index.
+
+For upstream evidence in OTLP query traces, restart the reference app with
+`RAG_TRACE_CONTENT=1`. The exporter verifies artifacts using the build snapshot's
+recorded artifact root, even if query logs now use another directory. Missing or
+invalid snapshots and evidence exceeding the 256000-byte per-value export limit
+are reported in `inspection_errors`. Historical traces are not backfilled.
+If the collection has no saved snapshot, build it deliberately with
+`rag-pipeline index` using the same corpus, Chroma directory and collection as
+the UI server. The reference context builder also records equal before/after
+truncation text because it currently applies no truncation.
 
 Artifact paths must be relative to the authorized artifact root, normally the
 trace file's directory. Checksums and path containment are enforced. If query logs
@@ -222,6 +234,9 @@ writer for this integration. See the
 | Stage span     | `rag.stage`                                     | string       | Required for stages in the table below. Use the canonical stage name.                                |
 | Stage span     | `rag.stage.status`                              | string       | Required. `completed` or `failed`. Set span status to ERROR for a failed stage.                      |
 | Stage span     | `rag.stage.k`                                   | integer      | Optional. Actual positive cutoff requested for retrieval or reranking.                               |
+| Stage span     | `rag.stage.recorded_at`                         | string       | `index_build` for captured build artifacts attached to a query trace.                                |
+| Stage span     | `rag.stage.complete`                            | boolean      | Optional. Whether the exported output fully covers the recorded stage scope. Omit with absent output. |
+| Stage span     | `rag.stage.index_run_id`                        | string       | Index build run ID shared by the captured build artifacts.                                           |
 | Stage span     | `rag.stage.input_json`, `rag.stage.output_json` | string       | Optional. Each string contains one complete JSON value using the shapes below.                       |
 | Stage span     | `error.type`                                    | string       | Optional. A sanitized error category for a failed stage.                                             |
 
@@ -236,8 +251,11 @@ ground-truth labels. Apply the same content policy to auto-instrumented spans.
 
 | Stage                    | Decoded `output_data` when available                                                                                                                                                                                       |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `corpus`                 | Source snapshot object with `documents`, `complete`, `scope`, and `snapshot_id`; also mapped to the envelope's `corpus` field.                                                                                            |
+| `parsing`, `chunking`, `document_embedding`, `indexing` | Recorded build outputs with source and chunk lineage, embedding configuration, and indexed IDs.                                                                                                    |
 | `query_embedding`        | Array of vectors, such as `[[0.1, 0.2]]`.                                                                                                                                                                                  |
 | `retrieval`, `reranking` | Ordered array of objects with `chunk_id`, `text`, and one-based `rank`, plus `doc_id` and numerical `score` if available. Use `[]` only when the observed stage returned zero results.                                     |
+| `selection`              | Candidate and selected IDs with exclusion reasons and filter status.                                                                                                                                                       |
 | `context_assembly`       | Actual context string or `{"text":"…","chunk_ids":["c1"]}` in context order.                                                                                                                                               |
 | `generation`             | Actual model output string. Optional `input_data` is an object with fields such as `prompt`, `model`, and `system_instruction`. Set `rag.answer.text` on the execution span when the final answer is available separately. |
 
@@ -308,45 +326,37 @@ produces:
 
 ## Attribution and evidence limits
 
-The FP1–FP7 details below describe the explicit `assessment_mode: "legacy_fp"`
-compatibility mode. The default `stage` mode uses the technical mechanisms and
-root-cause report documented in [Stage-based diagnosis](stage-diagnosis.md).
+The judge evaluates the technical mechanisms in [Stage-based diagnosis](stage-diagnosis.md).
+The report names the earliest supported root cause, independently supported
+contributors, unresolved mechanism checks, and exact artifact citations.
 
-The judge evaluates every FP1–FP7 category and returns the primary category/stage,
-all supported findings/contributors, confidence, concise justifications, and exact
-artifact citations. The taxonomy follows
-[Barnett et al., section 5](https://arxiv.org/pdf/2401.05856).
+External producers can include `deep_retrieval` results with `deep_k` to support
+`TOP_K_EXCLUSION`. Live adapters can gather a deeper probe. Saved-trace ingestion
+uses the supplied evidence. Recorded stage exceptions can support
+`UNCLASSIFIED_OPERATIONAL_FAILURE` when their stage is known.
 
-| Category                  | Required evidence                                                       |
-| ------------------------- | ----------------------------------------------------------------------- |
-| FP1 Missing Content       | A complete named corpus view; absence from top-K alone is insufficient. |
-| FP2 Missed Top Ranked     | Relevant indexed evidence demonstrably below a selection cutoff.        |
-| FP3 Not in Context        | Retrieved information lost before the exact model context.              |
-| FP4 Not Extracted         | Required context facts not used in the response.                        |
-| FP5 Wrong Format          | An explicit format constraint violated by the response.                 |
-| FP6 Incorrect Specificity | A supported mismatch between requested scope/detail and the answer.     |
-| FP7 Incomplete Answer     | Requested parts omitted despite their facts being available in context. |
-
-An external producer may include `deep_retrieval` results with `deep_k` to support
-FP2. Live optional adapters can also gather such a probe. Saved-trace ingestion
-never performs a new retrieval probe: absence of recorded deeper rank evidence
-limits FP2 attribution. Parsing/chunking and embedding observations may support
-contributors, but vector dimensions or hashes alone cannot establish embedding
-quality. Do not force errors outside the seven semantic categories into one of
-them. Recorded stage exceptions remain visible in `operational_failures` even
-when semantic attribution abstains.
-
-`diagnosed` means at least one fault is supported. `ABSTAIN` means no semantic
-fault is supported and checks remain unresolved. `NONE` requires every category
-to be confidently clear or inapplicable. Multiple faults and unknown categories
-can coexist; `unresolved_categories` and `attribution_complete` expose these limits.
-The confidence is an uncalibrated evidence score, not a measured probability.
+A report is `diagnosed` when a mechanism is supported, `abstained` when no fault
+is supported and checks remain unresolved, or `no_failure` when all checks are
+clear or inapplicable. `unresolved_issues` and `attribution_complete` show which
+checks still need evidence. Confidence is an uncalibrated evidence score.
 
 Full vectors and source observations remain in the original recorded payload.
 The judge sees vector dimensions/hashes and bounded source/chunk text views;
 shortened views are explicitly incomplete. `corpus_budget_chars` is shared across raw corpus, parsed documents and chunk
-text views and `max_judge_input_chars` caps the whole request. Over-budget requests
-abstain. Exact citation checks constrain provenance, not semantic correctness.
+text views, including the corpus snapshot carried by a `corpus` stage. Matching
+envelope/stage snapshots share one bounded view; distinct snapshots remain distinct
+and share the budget. Shortening either representation never leaves a complete
+corpus claim in the judge view.
+
+Stage boundaries and nested repeated values use `{"artifact_id": "..."}` references
+to citable artifacts. Identical artifact text with identical citation spans is
+serialized once; aliases use `text_ref` and preserve their own artifact IDs and
+the target's span numbering. The saved evidence retains the text used to resolve
+citations, and the original trace remains unchanged. `max_judge_input_chars` caps
+the serialized evidence payload actually sent to the judge, after deduplication
+and citation span encoding (excluding the system instruction and output schema).
+Over-budget requests abstain. Exact citation checks constrain provenance, not
+semantic correctness.
 
 Reports preserve the producer run ID, original telemetry, settings/revisions,
 input fingerprints, actual judge prompt/schema, model reply and evidence findings.

@@ -61,8 +61,9 @@ class GeminiInferenceEngine:
         if not isinstance(model_name, str) or not model_name.strip():
             raise ValueError("Gemini model_name must be a nonempty string")
         self.model_name, self._client = model_name, client
-        if min_request_interval_seconds is None:
+        if min_request_interval_seconds is None or request_timeout_seconds is None:
             _load_environment()
+        if min_request_interval_seconds is None:
             min_request_interval_seconds = float(
                 os.getenv("GEMINI_MIN_REQUEST_INTERVAL_SECONDS", "2")
             )

@@ -42,6 +42,7 @@
           "status": { "enum": ["completed", "failed", "not_used", "unknown"] },
           "input_data": {},
           "output_data": {},
+          "complete": { "type": "boolean" },
           "error": { "type": "object" },
           "recorded_at": { "type": "string" },
           "index_run_id": { "type": "string" },

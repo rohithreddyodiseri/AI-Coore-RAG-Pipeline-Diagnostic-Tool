@@ -1,7 +1,6 @@
 # Stage-based root-cause diagnosis
 
-The default engine evaluates technical failure mechanisms across ten pipeline stages.
-The seven Barnett outcomes are available only through the explicit `legacy_fp` mode.
+The engine evaluates technical failure mechanisms across ten pipeline stages.
 Reports use schema version `2.0`; execution envelopes continue to use version `1.0`.
 
 ```mermaid
@@ -53,8 +52,7 @@ proposed primary/contributing designation, and unresolved questions.
 Python requires every mechanism exactly once, strict fields and types, valid
 verbatim citation spans, stage compatibility, and confidence at least
 `abstain_below` (default `0.7`). Unsupported rows become `UNKNOWN`. An unresolved
-contradicting citation prevents accepting a fault. Each mechanism has additional
-observable prerequisites:
+contradicting citation prevents accepting a fault.
 
 Machine-checkable output constraints override the judge's semantic assessment.
 For the recognized JSON-only instruction, Python parses the complete answer;
@@ -62,13 +60,14 @@ Markdown fences, extra prose, duplicate keys, invalid constants, and unexpected
 keys produce `OUTPUT_FORMAT_VIOLATION` even when the judge proposed `CLEAR` or
 supplied unusable citations.
 
-For a judge-proposed fragmentation fault with at least two valid chunk citations,
-Python may attach their recorded parsing and chunking boundary artifacts after
-verifying unique chunk IDs, document/section identity, neighboring chunk numbers,
-and exact source offsets. Added citations are exposed as `derived_evidence` with
-`validation_notes`; the original judge reply stays in observations. This resolves
-structural provenance only. Missing or ambiguous lineage still abstains, and
-Python never creates a fragmentation fault from a split alone.
+Python computes observed differences between source and normalized text, embedding
+configurations, generated and indexed IDs, candidate rankings, and the context
+before and after truncation. The `comparison.*` artifacts expose those differences
+for Gemini to assess for query relevance. Large differences are represented by
+counts and bounded excerpts. When Gemini cites the affected candidate or another
+required observation, Python can attach missing structural citations and verify
+them against the trace. The report records these as `derived_evidence` and keeps
+the original judge reply in observations.
 
 | Mechanism | Required boundary facts |
 |---|---|
@@ -83,9 +82,9 @@ Python never creates a fragmentation fault from a split alone.
 | Token budget exclusion | Candidate ID and exclusion decision with nonnegative token counts and `used_tokens + token_count > budget`. |
 | Context truncation | Recorded `pre_truncation` and `post_truncation` text showing removal. |
 | Context delivery loss | Assembled context, delivered context, and actual generation prompt; delivered context must occur in that request. |
-| Incorrect/partial extraction | Citations from delivered context and answer, plus the actual generation request. Partial extraction also requires the query's information units. |
+| Incorrect/partial extraction | For a fault, cite the query, answer, actual request, and delivered span containing the exact `delivered_fact` that was omitted or misread. Partial extraction rejects a claim that cites a fact already present verbatim in the answer. |
 | Output format violation | Explicit request constraint and answer; recognized JSON-only requests and explicit JSON constraints receive a deterministic format check. |
-| Specificity mismatch | Cited, unambiguous request scope and answer; semantic interpretation belongs to the judge. |
+| Specificity mismatch | Accurate, materially complete facts at a level or scope of detail that conflicts with the request. Omission of a requested fact supported by delivered evidence is assessed under extraction. |
 
 The judge must not blame extraction when required facts never reached generation.
 It must consider equivalent delivered facts before treating an upstream omission
@@ -142,22 +141,21 @@ policy or truncation policy solely to populate telemetry. Without their actual
 decisions/boundaries, those mechanisms stay unresolved. Original corpus evidence
 currently means the captured source JSON text, not an unobserved original PDF.
 
-## Report and migration
+## Diagnostic report
 
 The report's `root_cause` contains the mechanism, stage, actual technical stage,
 confidence, rationale, evidence and validated designation. It also includes
 `contributing_failures`, all `evaluations`, `unresolved_issues`,
 `attribution_complete`, original observations, judge reply, settings, source hash
-and code revision. No primary FP category is emitted in stage mode.
+and code revision.
 
 `status` is `diagnosed` when a fault is supported, `abstained` when none is
 supported and any check is unknown, or `no_failure` when all checks are resolved.
-Cache identities distinguish stage mode from legacy mode. Low temperature and
-cached replay improve consistency; confidence remains an uncalibrated evidence
+Low temperature and cached replay improve consistency; confidence remains an uncalibrated evidence
 score. No reference answer or expected fault label enters the judge.
 
 ```json
-{"assessment_mode": "stage", "abstain_below": 0.7}
+{"abstain_below": 0.7}
 ```
 
 The existing commands continue to work:
@@ -170,5 +168,4 @@ rag-diagnose watch --trace-dir data/diagnostics --once --json
 
 Older traces can be ingested, but missing upstream or delivered-payload evidence
 causes abstention for the affected mechanisms. A new index build captures the
-additional lineage. FP1–FP7 benchmark scoring requires an explicit config with
-`"assessment_mode": "legacy_fp"`; it is not a technical-mechanism benchmark.
+additional lineage.

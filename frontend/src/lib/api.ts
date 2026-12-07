@@ -38,11 +38,17 @@ export type PipelineNode = {
   duration_ms: number | null;
   artifact_ids: string[];
 };
+export type DiagnosticStage = {
+  stage: string;
+  label: string;
+  mechanisms: string[];
+  observation_node_ids: string[];
+  artifact_ids: string[];
+};
 export type Verdict = {
   status: string;
   primary_stage: string | null;
-  category: string | null;
-  mechanism?: string | null;
+  mechanism: string | null;
   evaluations?: { mechanism: string; status: string; rationale: string; confidence: number }[];
   unresolved_mechanisms?: { mechanism: string; questions: string[] }[];
   confidence: number | null;
@@ -53,6 +59,7 @@ export type Verdict = {
 export type TraceDetail = {
   execution: Execution;
   graph: { nodes: PipelineNode[]; edges: { from: string; to: string; kind: string }[] };
+  diagnostic_stages?: DiagnosticStage[];
   execution_artifact_ids?: string[];
   latest_live_diagnosis: { state: string; verdict?: Verdict; error?: { message: string } } | null;
 };

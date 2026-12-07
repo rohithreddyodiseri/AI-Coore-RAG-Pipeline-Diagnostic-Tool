@@ -68,6 +68,7 @@ def test_ask_logs_each_pipeline_stage(tmp_path, monkeypatch):
         "query_embedding",
         "retrieval",
         "selection",
+        "context_boundary",
         "prompt_construction",
         "generation_request",
         "generation",
@@ -77,10 +78,10 @@ def test_ask_logs_each_pipeline_stage(tmp_path, monkeypatch):
     assert events[1]["inputs"]["texts"] == ["What is the diagnostic answer?"]
     assert events[1]["outputs"] == [[0.1, 0.2]]
     assert events[2]["outputs"][0]["text"] == "The diagnostic answer is 42."
-    assert events[4]["outputs"]["input"].startswith("Question:")
-    assert events[6]["outputs"]["output_text"] == "It is 42."
-    assert events[7]["outputs"]["answer"] == "It is 42."
-    request = events[5]["inputs"]
+    assert events[5]["outputs"]["input"].startswith("Question:")
+    assert events[7]["outputs"]["output_text"] == "It is 42."
+    assert events[8]["outputs"]["answer"] == "It is 42."
+    request = events[6]["inputs"]
     assert request["prompt"] == client.requests[0]["contents"]
     assert request["delivered_context"] in request["prompt"]
 

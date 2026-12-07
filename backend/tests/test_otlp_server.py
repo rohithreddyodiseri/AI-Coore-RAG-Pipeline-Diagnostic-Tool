@@ -353,6 +353,23 @@ def test_ui_reads_real_executions_artifacts_spans_and_health(server):
     assert detail["latest_live_diagnosis"] is None
     assert not detail["replay_capabilities"]["judge_only"]["available"]
     assert detail["graph"]["nodes"][0]["stage"] == "generation"
+    stages = detail["diagnostic_stages"]
+    assert [stage["stage"] for stage in stages] == [
+        "corpus",
+        "normalization",
+        "chunking",
+        "embedding",
+        "indexing",
+        "retrieval",
+        "reranking",
+        "selection",
+        "context",
+        "generation",
+    ]
+    assert stages[2]["mechanisms"] == ["CHUNK_FRAGMENTATION"]
+    assert stages[2]["observation_node_ids"] == stages[2]["artifact_ids"] == []
+    assert stages[-1]["observation_node_ids"] == [stage.span_id.hex()]
+    assert stages[-1]["artifact_ids"] == ["generation.input_data"]
     artifact_path = path + "/artifacts/generation.input_data"
     artifact = json.loads(call(server, "GET", artifact_path, VIEWER)[2])
     validate_ui("Artifact", artifact)

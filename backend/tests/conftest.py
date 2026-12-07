@@ -6,9 +6,10 @@ from copy import deepcopy
 import pytest
 
 from rag_diagnostic.config import DiagnosticConfig
-from rag_diagnostic.diagnostic_engine import DiagnosticEngine, trace_artifacts
+from rag_diagnostic.diagnostic_engine import DiagnosticEngine
 from rag_diagnostic.judge import LLMJudge
-from rag_diagnostic.taxonomy import CATEGORIES
+from rag_diagnostic.mechanisms import MECHANISM_STAGE
+from rag_diagnostic.stage_diagnosis import unknown
 
 FACT = "Ada built the tower in 1902."
 QUERY = "Who built the tower, and when? Return a JSON object with builder and year."
@@ -27,47 +28,18 @@ def sample_trace():
     }
 
 
-def cite(artifacts, key, quote=None):
-    return {"artifact_id": key, "quote": artifacts[key]["text"] if quote is None else quote}
-
-
-def report(trace, faults=(), clear=False):
-    artifacts = trace_artifacts(trace)
-    rows = [
-        {
-            "category": c.code,
-            "status": "clear" if clear else "unknown",
-            "stage": None,
-            "confidence": 0.93 if clear else 0,
-            "rationale": "Supported." if clear else "Unobserved.",
-            "evidence": [
-                cite(artifacts, "query"),
-                cite(artifacts, "context.text"),
-                cite(artifacts, "generation.answer"),
-            ]
-            if clear
-            else [],
-            "contributing_stages": [],
-        }
-        for c in CATEGORIES
-    ]
-    for code, stage, keys in faults:
-        rows[int(code[-1]) - 1] = {
-            "category": code,
-            "status": "fault",
-            "stage": stage,
-            "confidence": 0.93,
-            "rationale": f"Observed {code} evidence at the cited boundaries.",
-            "evidence": [cite(artifacts, key) for key in keys],
-            "contributing_stages": [],
-        }
-    return {
-        "failure_category": faults[0][0] if faults else "NONE" if clear else "ABSTAIN",
-        "primary_fault_stage": faults[0][1] if faults else None,
-        "confidence": 0.93,
-        "reason": "Inspect the cited artifacts; unobserved checks are unknown.",
-        "evaluations": rows,
-    }
+def judge_reply(mechanism=None, *artifact_ids):
+    rows = {name: unknown(name, "Unobserved.") for name in MECHANISM_STAGE}
+    if mechanism is not None:
+        rows[mechanism].update(
+            status="FAULT",
+            designation="primary",
+            confidence=0.93,
+            rationale="Observed a failure at the cited boundaries.",
+            evidence=[{"artifact_id": key, "span_id": 0} for key in artifact_ids],
+            unresolved_questions=[],
+        )
+    return {"evaluations": list(rows.values())}
 
 
 class FakeClient:
@@ -110,7 +82,6 @@ def make_engine(tmp_path):
             runs_dir=str(tmp_path / "runs"),
             judge_cache=str(tmp_path / "judge.json"),
             **overrides,
-            assessment_mode="legacy_fp",
         )
         client = FakeClient(reply)
         judge = LLMJudge(
@@ -118,7 +89,6 @@ def make_engine(tmp_path):
             config.judge_cache,
             client,
             config.judge_max_output_tokens,
-            assessment_mode="legacy_fp",
         )
         return DiagnosticEngine(config, judge), client
 

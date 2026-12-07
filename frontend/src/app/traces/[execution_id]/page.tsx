@@ -6,7 +6,12 @@ import { useState } from "react";
 import ApiStatus from "@/components/ApiStatus";
 import PipelineGraph from "@/components/PipelineGraph";
 import { useApi } from "@/hooks/use-api";
-import type { Artifact, TraceDetail } from "@/lib/api";
+import type { Artifact, PipelineNode, TraceDetail } from "@/lib/api";
+
+function stageStatus(node: PipelineNode) {
+  const status = { completed: "Completed", failed: "Failed", not_used: "Not used" }[node.status];
+  return `${status ?? "Unknown"}${node.duration_ms == null ? "" : ` · ${node.duration_ms.toFixed(2)} ms`}`;
+}
 
 function ArtifactInspector({ executionId, id }: { executionId: string; id: string }) {
   const result = useApi<Artifact>(`traces/${encodeURIComponent(executionId)}/artifacts/${encodeURIComponent(id)}`);
@@ -50,12 +55,38 @@ export default function TraceDetailPage() {
       setRequesting(false);
     }
   }
-  const [selectedNodeId, setSelectedNodeId] = useState("");
+  const [selection, setSelection] = useState<{ stage?: string; node?: string }>({});
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
   const trace = result.data;
-  const selectedNode = trace?.graph.nodes.find((node) => node.node_id === selectedNodeId) ?? trace?.graph.nodes[0];
+  const stages = trace?.diagnostic_stages ?? [];
+  const nodes = trace?.graph.nodes ?? [];
+  const selectedNode = nodes.find((node) => node.node_id === selection.node) ??
+    (stages.length === 0 ? nodes[0] : undefined);
+  const selectedStage = selectedNode ? undefined : stages.find((stage) => stage.stage === selection.stage) ??
+    stages.find((stage) => stage.observation_node_ids.some((id) =>
+      nodes.some((node) => node.node_id === id && node.status !== "not_used")
+    )) ?? stages.find((stage) => stage.artifact_ids.length > 0) ?? stages[0];
   const verdict = trace?.latest_live_diagnosis?.verdict;
-  const artifactIds = selectedArtifactId ? [selectedArtifactId] : selectedNode?.artifact_ids ?? [];
+  const primaryStage = stages.find((stage) =>
+    verdict?.mechanism === "UNCLASSIFIED_OPERATIONAL_FAILURE"
+      ? nodes.some((node) =>
+        stage.observation_node_ids.includes(node.node_id) && node.stage === verdict.primary_stage
+      )
+      : verdict?.mechanism != null && stage.mechanisms.includes(verdict.mechanism)
+  );
+  const primarySpanStage = nodes.find((node) =>
+    (node.stage === verdict?.primary_stage &&
+      (stages.length === 0 || primaryStage?.observation_node_ids.includes(node.node_id))) ||
+    (primaryStage?.stage === "context" && primaryStage.observation_node_ids.includes(node.node_id))
+  )?.stage;
+  const artifactIds = selectedNode?.artifact_ids ?? selectedStage?.artifact_ids ?? [];
+  const activeArtifactId = selectedArtifactId ?? artifactIds[0];
+  const showingCitation = selectedArtifactId != null && !artifactIds.includes(selectedArtifactId);
+
+  function selectStage(next: typeof selection) {
+    setSelection(next);
+    setSelectedArtifactId(null);
+  }
 
   return <main className="min-h-screen bg-slate-950 p-6 text-slate-100">
     <div className="mx-auto max-w-7xl space-y-6">
@@ -83,21 +114,56 @@ export default function TraceDetailPage() {
         </section>
 
         <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-          <h2 className="font-semibold">Observed stages</h2>
-          {trace.graph.nodes.length > 0 ? <PipelineGraph graph={trace.graph} selectedNodeId={selectedNode?.node_id ?? ""} primaryStage={verdict?.primary_stage ?? ""} onSelectNode={(id) => { setSelectedNodeId(id); setSelectedArtifactId(null); }} /> : <p className="mt-4 text-slate-400">No supported stage spans were captured. Inspect the recorded spans for available metadata.</p>}
-          <p className="mt-3 text-xs text-slate-400">Edges show captured parent relationships between stages. A completed stage can still contribute to a wrong answer.</p>
+          <h2 className="font-semibold">Diagnostic stages</h2>
+          <p className="mt-2 text-sm text-slate-400">Select a stage to inspect its evidence.</p>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-5">
+            {stages.map((stage) => {
+              const observations = nodes.filter((node) => stage.observation_node_ids.includes(node.node_id));
+              const selected = selectedStage?.stage === stage.stage;
+              return <button
+                key={stage.stage}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => selectStage({ stage: stage.stage })}
+                className={`min-h-24 rounded-lg border p-3 text-left focus-visible:outline-2 focus-visible:outline-cyan-300 ${selected ? "border-cyan-400 bg-cyan-950/50" : "border-slate-700 bg-slate-950 hover:border-slate-500"}`}
+              >
+                <span className="block text-sm font-semibold">{stage.label}</span>
+                {observations.length > 0 ? observations.map((node) => (
+                  <span key={node.node_id} className="mt-1.5 block text-xs text-slate-400">
+                    {node.label !== stage.label && `${node.label} · `}{stageStatus(node)}
+                  </span>
+                )) : <span className="mt-1.5 block text-xs text-slate-400">
+                  {stage.artifact_ids.length > 0 ? "Diagnostic evidence available" : "Not captured"}
+                </span>}
+                {primaryStage?.stage === stage.stage && <span className="mt-1.5 block text-xs text-amber-300">Primary diagnosed fault</span>}
+              </button>;
+            })}
+          </div>
+          <details className="mt-4 text-sm">
+            <summary className="cursor-pointer text-cyan-300">Observed stage spans</summary>
+            {nodes.length > 0 ? <>
+              <PipelineGraph graph={trace.graph} selectedNodeId={selectedNode?.node_id ?? ""} primaryStage={primarySpanStage ?? ""} onSelectNode={(id) => selectStage({ node: id })} />
+              <p className="mt-3 text-xs text-slate-400">Edges show captured parent relationships between stages.</p>
+            </> : <p className="mt-3 text-slate-400">No supported stage spans were captured.</p>}
+          </details>
         </section>
 
         <div className="grid items-start gap-5 lg:grid-cols-2">
 
           <section className="min-w-0 rounded-xl border border-slate-800 bg-slate-900 p-5">
             <h2 className="font-semibold">Artifact inspector</h2>
-            <p className="mt-2 text-sm text-slate-400">Selected stage: {selectedNode?.label ?? "None captured"}</p>
-            {selectedArtifactId && <button className="mt-3 text-sm text-cyan-400" onClick={() => setSelectedArtifactId(null)}>Show stage artifacts</button>}
-            {artifactIds.length === 0 && <p className="mt-4 text-sm text-slate-400">No artifacts captured for this stage.</p>}
-            {artifactIds.map((id) => <ArtifactInspector key={id} executionId={executionId} id={id} />)}
+            <p className="mt-2 text-sm text-slate-400">Selected stage: {selectedNode?.label ?? selectedStage?.label ?? "None captured"}</p>
+            {showingCitation && <button className="mt-3 text-sm text-cyan-400" onClick={() => setSelectedArtifactId(null)}>Show stage artifacts</button>}
+            {!activeArtifactId && <p className="mt-4 text-sm text-slate-400">No artifacts captured for this stage.</p>}
+            {artifactIds.length > 1 && !showingCitation && <label className="mt-3 block text-sm text-slate-300">
+              Artifact
+              <select className="mt-1 block w-full rounded border border-slate-700 bg-slate-950 p-2" value={activeArtifactId} onChange={(event) => setSelectedArtifactId(event.target.value)}>
+                {artifactIds.map((id) => <option key={id} value={id}>{id}</option>)}
+              </select>
+            </label>}
+            {activeArtifactId && <ArtifactInspector key={activeArtifactId} executionId={executionId} id={activeArtifactId} />}
             {Boolean(trace.execution_artifact_ids?.length) && <h3 className="mt-5 font-semibold">Execution artifacts</h3>}
-            {trace.execution_artifact_ids?.filter((id) => !artifactIds.includes(id)).map((id) => <ArtifactInspector key={id} executionId={executionId} id={id} />)}
+            {trace.execution_artifact_ids?.filter((id) => id !== activeArtifactId).map((id) => <ArtifactInspector key={id} executionId={executionId} id={id} />)}
           </section>
 
           <section className="rounded-xl border border-amber-400/30 bg-slate-900 p-5">
@@ -113,7 +179,7 @@ export default function TraceDetailPage() {
               <p role="status" className="mt-3 text-sm text-cyan-300">Diagnosis {trace.execution.diagnosis_state}. This view updates automatically.</p>
             )}
             {!verdict ? <p role="status" className="mt-4 text-sm text-slate-300">{trace.latest_live_diagnosis?.error?.message ?? (trace.execution.diagnosis_state === "not_requested" ? "No diagnostic run has been requested for this execution. Telemetry and runtime errors alone do not establish a diagnostic root cause.": `Diagnosis ${trace.execution.diagnosis_state.replaceAll("_", " ")}.`)}</p> : <>
-              <p className="mt-4 text-amber-300">{verdict.status} · {verdict.mechanism ?? verdict.category ?? "No mechanism established"} · {verdict.primary_stage?.replaceAll("_", " ") ?? "No stage assigned"}</p>
+              <p className="mt-4 text-amber-300">{verdict.status} · {verdict.mechanism ?? "No mechanism established"} · {primaryStage?.label ?? verdict.primary_stage?.replaceAll("_", " ") ?? "No stage assigned"}</p>
               <p className="mt-3 text-sm text-slate-300">{verdict.summary}</p>
               <p className="mt-4 text-sm text-cyan-400">Evidence score: {verdict.confidence == null ? "Unavailable": `${(verdict.confidence * 100).toFixed(0)}%`}</p>
               <p className="mt-1 text-xs text-slate-400">Uncalibrated score; not a probability of correctness.</p>

@@ -33,14 +33,12 @@ supports unflagged executions. `--no-auto-diagnose` disables automatic schedulin
 Missing query content produces `insufficient_evidence` without calling the judge.
 
 `latest_live_diagnosis` includes the validated result, audit fingerprints, and
-technical `verdict.mechanism`. Technical diagnoses have a null legacy FP category;
-they are not mapped to FP1–FP7. `verdict.evaluations` and
-`verdict.unresolved_mechanisms` expose individual mechanism checks and missing
-evidence. Citation artifact IDs resolve through the existing artifact endpoint to
-the exact captured judge evidence. Health analyzed/abstention counts use completed
-live diagnoses; FP category counts remain zero for technical diagnoses. Replay
-capabilities remain unavailable. Standalone diagnostic-run listing, benchmark,
-and replay routes below describe the planned contract and are not implemented.
+`verdict.mechanism`. `verdict.evaluations` and `verdict.unresolved_mechanisms`
+expose individual mechanism checks and missing evidence. Citation artifact IDs
+resolve through the artifact endpoint to the captured judge evidence. Health
+analyzed and abstention counts use completed live diagnoses. Replay capabilities
+remain unavailable. Standalone diagnostic-run listing, benchmark, and replay
+routes below describe the planned contract.
 The live UI does not substitute examples for missing results.
 
 ## Routes
@@ -104,21 +102,13 @@ match their response enums. All IDs except OpenTelemetry IDs are opaque to the U
 - Rank top failing apps by `flagged_traces` and display runtime failures
   separately. Return latency bottlenecks in descending mean duration using
   known, observed stage timings. Use `sample_count` to show how many
-  observations contributed to each mean. Return zero for empty category
-  buckets. Count only the primary FP1–FP7 category once per diagnosed trace.
-  Render category names using the [engine taxonomy](../backend/src/rag_diagnostic/taxonomy.py).
-  Display `sampled` or `unknown` coverage alongside KPIs when applicable.
-- Use benchmark `actual_labels` as rows and `predicted_labels` as columns.
-  Omitted cells are zero. Represent an exact multi-label set as a sorted
-  `+`-joined string, an empty set as `NONE`, and a judge abstention as
-  `ABSTAIN` in the prediction column. Include category matrices and scores
-  only for cases with category ground truth. For per-label metrics, precision
-  is TP / (TP + FP), recall is TP / (TP + FN), and support is the actual
-  positive count. An abstention is a missed prediction for any true label.
-  Score undefined rates as `null`. The current evaluator already produces
-  an exact stage-set confusion matrix and accuracy. Person 1 needs case-level
-  expected and predicted label sets to calculate the per-label metrics and a
-  category matrix.
+  observations contributed to each mean. Display `sampled` or `unknown`
+  coverage alongside KPIs when applicable.
+- For planned benchmark matrices, use `actual_labels` as rows and
+  `predicted_labels` as columns. Omitted cells are zero. Represent an exact
+  multi-label set as a sorted `+`-joined string, an empty set as `NONE`, and a
+  judge abstention as `ABSTAIN` in the prediction column. For current Accuracy
+  runs and case-level scoring, see [Technical mechanism benchmark](mechanism-benchmark.md).
 - Map audit fields from `run.code_revision`, `run.config_fingerprint`,
   `observations.input.source_sha256`, and `observations.judge`. Resolve the
   provider's exact model version when available and use `null` otherwise.
@@ -133,6 +123,10 @@ match their response enums. All IDs except OpenTelemetry IDs are opaque to the U
   Use `parent_span` for span hierarchy and `observed_dependency` for
   captured stage dependencies. Render `query_rewrite` when observed by an
   app. The current producer contract does not require it.
+- Use `diagnostic_stages` to render the ten stages in taxonomy order.
+  `observation_node_ids` link to recorded graph nodes, and `artifact_ids` link
+  to captured artifacts and evidence reconstructed for diagnosis. Empty lists
+  indicate missing evidence. Display `not_used` only for a recorded bypass.
 - Use node `status` to highlight runtime failures and the verdict to
   highlight attributed faults. Fetch node evidence on demand. All artifact
   references in the graph and verdict must resolve within the execution,
@@ -141,7 +135,7 @@ match their response enums. All IDs except OpenTelemetry IDs are opaque to the U
   Use `execution_artifact_ids` for evidence such as the original query or
   final answer that belongs to the whole execution.
   An available `chunks` artifact with `content: []` is an observed empty result.
-- Map the engine's `primary_fault_stage`, `failure_category`, and validated
+- Map the engine's `primary_fault_stage`, `failure_mechanism`, and validated
   evidence into the verdict. Show confidence as an uncalibrated evidence
   score. Display abstention with no gauge. A completed job may have an
   abstained verdict. If the judge could not run because required evidence was

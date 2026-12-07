@@ -31,7 +31,7 @@ CONTRACT_VERSION = "1.0"
 EXECUTION_SPAN = "rag.query"
 STAGES = {
     "corpus", "parsing", "chunking", "document_embedding", "indexing", "query_rewrite",
-    "query_embedding", "retrieval", "reranking", "context_assembly", "generation",
+    "query_embedding", "retrieval", "reranking", "selection", "context_assembly", "generation",
 }  # fmt: skip
 OTLP_STATUS_ERROR = 2
 
@@ -150,7 +150,7 @@ def _execution_record(
     execution: dict[str, Any], spans: dict[tuple[str, str], dict[str, Any]]
 ) -> dict[str, Any]:
     attrs = execution["attributes"]
-    notes: list[str] = []
+    notes: list[str] = list(attrs.get("rag.inspection_errors", []))
 
     status = attrs.get("rag.execution.status")
     if status not in ("completed", "failed"):
@@ -180,6 +180,9 @@ def _execution_record(
         },
         "stages": _stages(execution, spans, notes),
     }
+    corpus = record["stages"].get("corpus", {}).get("output_data")
+    if isinstance(corpus, dict):
+        record["corpus"] = corpus
 
     query = attrs.get("rag.query.text")
     if isinstance(query, str) and query.strip():
@@ -256,6 +259,7 @@ def _execution_ancestor(span: dict[str, Any], trace_spans: dict[str, dict[str, A
 
 def _stage_record(stage: str, span: dict[str, Any], notes: list[str]) -> dict[str, Any]:
     attrs = span["attributes"]
+    notes.extend(f"{stage}: {note}" for note in attrs.get("rag.inspection_errors", []))
     status = attrs.get("rag.stage.status")
     if status not in ("completed", "failed"):
         status = "failed" if span["status_code"] == OTLP_STATUS_ERROR else "unknown"
@@ -288,6 +292,23 @@ def _stage_record(stage: str, span: dict[str, Any], notes: list[str]) -> dict[st
 
     if isinstance(attrs.get("error.type"), str):
         record["error"] = {"type": attrs["error.type"]}
+    if "output_data" in record and isinstance(attrs.get("rag.stage.complete"), bool):
+        record["complete"] = attrs["rag.stage.complete"]
+    if stage == "context_assembly" and isinstance(record.get("output_data"), dict):
+        for key in ("pre_truncation", "post_truncation"):
+            if isinstance(record["output_data"].get(key), str):
+                record[key] = record["output_data"][key]
+    for attribute, field in (
+        ("rag.stage.recorded_at", "recorded_at"),
+        ("rag.stage.index_run_id", "index_run_id"),
+    ):
+        value = attrs.get(attribute)
+        if isinstance(value, str) and value:
+            record[field] = value
+    if stage in ("query_embedding", "document_embedding"):
+        input_data = record.get("input_data")
+        if isinstance(input_data, dict) and isinstance(input_data.get("configuration"), dict):
+            record["configuration"] = input_data["configuration"]
     return record
 
 

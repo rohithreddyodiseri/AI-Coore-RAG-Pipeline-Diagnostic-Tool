@@ -73,11 +73,16 @@ def test_content_capture_records_evidence_shapes(make_pipeline, spans, monkeypat
     assert context["text"].startswith("[1] Hybrid search")
     generation = finished["rag.generation"].attributes
     assert json.loads(generation["rag.stage.output_json"]) == "Use hybrid search and reranking."
-    assert set(json.loads(generation["rag.stage.input_json"])) == {
-        "prompt",
-        "system_instruction",
-        "model",
+    request = json.loads(generation["rag.stage.input_json"])
+    assert set(request) == {
+        "prompt", "system_instruction", "model", "temperature", "delivered_context",
     }
+    assert request["delivered_context"] in request["prompt"]
+    selection = json.loads(finished["rag.selection"].attributes["rag.stage.output_json"])
+    assert selection["complete"] is True
+    assert [decision["chunk_id"] for decision in selection["decisions"]] == [
+        "chunk-a", "chunk-b",
+    ]
 
 
 def test_flag_reason_marks_the_query_for_diagnosis(make_pipeline, spans):

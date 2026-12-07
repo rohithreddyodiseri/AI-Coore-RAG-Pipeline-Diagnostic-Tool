@@ -48,6 +48,7 @@ package-dir = {"" = "backend/src"}
 where = ["backend/src"]
 
 [tool.setuptools.package-data]
+rag_diagnostic = ["mechanism-cases.yaml"]
 rag_pipeline = ["static/*.html"]
 
 [tool.pytest.ini_options]
