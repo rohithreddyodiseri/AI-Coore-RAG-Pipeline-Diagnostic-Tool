@@ -56,8 +56,7 @@
         "latency_bottlenecks": [{ "stage": "generation", "sample_count": 18, "avg_ms": 180 }]
       }
     ],
-    "latency_bottlenecks": [{ "stage": "generation", "sample_count": 18, "avg_ms": 180 }],
-    "primary_category_counts": { "FP1": 0, "FP2": 0, "FP3": 1, "FP4": 0, "FP5": 0, "FP6": 0, "FP7": 0 }
+    "latency_bottlenecks": [{ "stage": "generation", "sample_count": 18, "avg_ms": 180 }]
   },
   "TraceDetail": {
     "execution": {
@@ -74,7 +73,7 @@
     "graph": {
       "nodes": [
         { "node_id": "retrieve", "stage": "retrieval", "label": "Retrieve chunks", "status": "completed", "duration_ms": 14, "artifact_ids": ["retrieval.chunks", "retrieval.chunk.0"] },
-        { "node_id": "context", "stage": "context_assembly", "label": "Build context", "status": "completed", "duration_ms": 3, "artifact_ids": ["context.text"] },
+        { "node_id": "context", "stage": "context_assembly", "label": "Build context", "status": "completed", "duration_ms": 3, "artifact_ids": ["context.text", "boundary.context_assembly"] },
         { "node_id": "generate", "stage": "generation", "label": "Generate answer", "status": "completed", "duration_ms": 180, "tokens": { "input": 280, "output": 26 }, "artifact_ids": [] }
       ],
       "edges": [
@@ -107,20 +106,19 @@
       },
       "verdict": {
         "status": "diagnosed",
-        "primary_stage": "context_assembly",
-        "category": "FP3",
+        "primary_stage": "context",
+        "mechanism": "CONTEXT_TRUNCATION",
         "confidence": 0.89,
         "contributing_stages": [],
-        "unresolved_categories": ["FP1"],
-        "summary": "A retrieved passage relevant to the question was omitted from the generation context.",
+        "unresolved_mechanisms": [],
+        "summary": "A relevant passage was removed during context truncation.",
         "evidence_trail": [
           {
-            "stage": "context_assembly",
-            "category": "FP3",
-            "finding": "The retrieved passage states the cutoff, but the generated context contains only a ranking overview.",
+            "stage": "context",
+            "mechanism": "CONTEXT_TRUNCATION",
+            "finding": "The pre-truncation context contains the cutoff and the post-truncation context contains only a ranking overview.",
             "citations": [
-              { "artifact_id": "retrieval.chunk.0", "quote": "The cutoff is 15 results." },
-              { "artifact_id": "context.text", "quote": "Results are ranked by similarity." }
+              { "artifact_id": "boundary.context_assembly", "quote": "{\"post_truncation\": \"Results are ranked by similarity.\", \"pre_truncation\": \"The cutoff is 15 results. Results are ranked by similarity.\"}" }
             ]
           }
         ],
@@ -128,7 +126,7 @@
           {
             "action": "Test retaining the passage when the context limit is reached.",
             "origin": "rule",
-            "related_artifact_ids": ["retrieval.chunk.0", "context.text"]
+            "related_artifact_ids": ["boundary.context_assembly"]
           }
         ]
       }
@@ -158,6 +156,12 @@
       "kind": "context",
       "availability": "available",
       "content": "Results are ranked by similarity."
+    },
+    "boundary.context_assembly": {
+      "artifact_id": "boundary.context_assembly",
+      "kind": "other",
+      "availability": "available",
+      "content": "{\"post_truncation\": \"Results are ranked by similarity.\", \"pre_truncation\": \"The cutoff is 15 results. Results are ranked by similarity.\"}"
     }
   },
   "BenchmarkReport": {

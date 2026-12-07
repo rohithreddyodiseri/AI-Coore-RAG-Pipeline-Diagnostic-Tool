@@ -132,7 +132,7 @@ FAULTS = [
     ("CONTEXT_TRUNCATION", ["boundary.context_assembly"]),
     (
         "INCORRECT_EVIDENCE_EXTRACTION",
-        ["generation.delivered_context", "generation.answer", "boundary.generation"],
+        ["query", "generation.delivered_context", "generation.answer", "boundary.generation"],
     ),
     (
         "PARTIAL_EVIDENCE_EXTRACTION",
@@ -146,7 +146,10 @@ FAULTS = [
 @pytest.mark.parametrize("mechanism,keys", FAULTS)
 def test_supported_mechanisms(execution, mechanism, keys):
     artifacts, _ = reconstruct(execution)
-    rows = validate(assessment(mechanism, keys), artifacts, execution, 0.7)
+    raw = assessment(mechanism, keys)
+    if mechanism in ("INCORRECT_EVIDENCE_EXTRACTION", "PARTIAL_EVIDENCE_EXTRACTION"):
+        next(r for r in raw["evaluations"] if r["mechanism"] == mechanism)["delivered_fact"] = "Ada"
+    rows = validate(raw, artifacts, execution, 0.7)
     row = next(r for r in rows if r["mechanism"] == mechanism)
     assert row["status"] == "FAULT", row["rationale"]
     assert row["designation"] == "primary"
@@ -169,6 +172,13 @@ def test_extraction_loss_differs_from_source_absence(execution):
     artifacts, _ = reconstruct(execution)
     raw = assessment("EXTRACTION_LOSS", ["boundary.parsing", "corpus.document.0"])
     assert validate(raw, artifacts, execution, 0.7)[1]["status"] == "FAULT"
+    clear = assessment("EXTRACTION_LOSS", ["boundary.parsing", "corpus.document.0"], "CLEAR")
+    result = validate(clear, artifacts, execution, 0.7)[1]
+    assert result["status"] == "UNKNOWN"
+    assert "text was removed" in result["rationale"]
+    assert json.loads(artifacts["comparison.extraction.0"]["text"])["removed_passages"] == [
+        "Ada built it. In 1902."
+    ]
     execution["stages"]["parsing"]["complete"] = False
     artifacts, _ = reconstruct(execution)
     assert validate(raw, artifacts, execution, 0.7)[1]["status"] == "UNKNOWN"
@@ -232,6 +242,60 @@ def test_reranker_demotion_requires_candidate_identity(execution):
     assert validate(raw, artifacts, execution, 0.7)[6]["status"] == "FAULT"
 
 
+def test_rank_citation_repair_requires_a_cited_candidate_that_entered_reranking(execution):
+    stages = execution["stages"]
+    reranker_input = stages["retrieval"]["output_data"]
+    stages["reranking"] = {"input_data": reranker_input, "output_data": []}
+    raw = assessment("RERANKING_DEGRADATION", ["retrieval.chunk.0"])
+    artifacts, _ = reconstruct(execution)
+    result = validate(raw, artifacts, execution, 0.7)[6]
+    assert result["status"] == "FAULT"
+    assert {c["artifact_id"] for c in result["derived_evidence"]} == {
+        "retrieval.manifest", "reranking.manifest", "comparison.reranking",
+    }
+    stages["reranking"]["input_data"] = []
+    artifacts, _ = reconstruct(execution)
+    assert validate(raw, artifacts, execution, 0.7)[6]["status"] == "UNKNOWN"
+
+
+def test_index_difference_uses_recorded_ids_beyond_the_judge_text_view(execution):
+    chunking = execution["stages"]["chunking"]
+    judge_view = {
+        **execution,
+        "stages": {
+            **execution["stages"],
+            "chunking": {**chunking, "complete": False, "output_data": chunking["output_data"][:1]},
+        },
+    }
+    artifacts, _ = reconstruct(judge_view, recorded_trace=execution)
+    index = json.loads(artifacts["comparison.indexing"]["text"])
+    context = json.loads(artifacts["comparison.truncation"]["text"])
+    assert index["missing_ids_sample"] == ["b"]
+    assert context["removed_passages"] == [" built it."]
+    raw = assessment("INDEXING_FAILURE", ["comparison.indexing"])
+    row = validate(raw, artifacts, judge_view, 0.7, recorded_trace=execution)[4]
+    assert row["status"] == "FAULT"
+
+
+@pytest.mark.parametrize("fact", [None, "In 1902.", "Ada"])
+def test_partial_extraction_requires_the_specific_omitted_delivered_fact(execution, fact):
+    execution["query"] = "Who built it and when?"
+    execution["final_answer"] = "Ada built it."
+    raw = assessment(
+        "PARTIAL_EVIDENCE_EXTRACTION",
+        ["query", "generation.delivered_context", "generation.answer"],
+    )
+    raw["evaluations"][12]["delivered_fact"] = fact
+    artifacts, _ = reconstruct(execution)
+    assert validate(raw, artifacts, execution, 0.7)[12]["status"] == "UNKNOWN"
+
+    request = execution["stages"]["generation"]["input_data"]
+    request.update(delivered_context="Ada built it. In 1902.", prompt="Ada built it. In 1902.")
+    artifacts, _ = reconstruct(execution)
+    status = validate(raw, artifacts, execution, 0.7)[12]["status"]
+    assert status == ("FAULT" if fact == "In 1902." else "UNKNOWN")
+
+
 def test_invalid_citation_confidence_and_contradiction_abstain(execution):
     artifacts, _ = reconstruct(execution)
     for modification in (
@@ -291,7 +355,6 @@ def test_python_selects_earliest_confirmed_root(execution, tmp_path):
     assert report["root_cause"]["mechanism"] == "EMBEDDING_MISMATCH"
     assert report["contributing_failures"][0]["mechanism"] == "OUTPUT_FORMAT_VIOLATION"
     assert report["schema_version"] == "2.0"
-    assert "failure_category" not in report
     assert len(report["evaluations"]) == 16
     assert report["observations"]["trace"] == execution
 
@@ -312,7 +375,6 @@ def test_strict_mechanism_schema(execution):
     with pytest.raises(ValueError, match="exactly once"):
         validate(raw, artifacts, execution, 0.7)
     assert OUTPUT_SCHEMA["additionalProperties"] is False
-    assert DiagnosticConfig().assessment_mode == "stage"
 
 
 @pytest.mark.parametrize("mutation", ["duplicate_id", "invalid_score"])

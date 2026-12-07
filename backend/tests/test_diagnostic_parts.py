@@ -2,20 +2,17 @@ import json
 from copy import deepcopy
 
 import pytest
-from conftest import FACT, FakeClient, report
+from conftest import FACT, FakeClient, judge_reply
 
 from rag_diagnostic.config import DiagnosticConfig
 from rag_diagnostic.diagnostic_engine import trace_artifacts
-from rag_diagnostic.evaluate import evaluate_traces, render_report, split_executions
 from rag_diagnostic.judge import LLMJudge, build_judge
-from rag_diagnostic.labels import load_labels
 from rag_diagnostic.trace import Context, QueryTrace, ScoredChunk
 
 
 def test_default_is_llm_as_judge(tmp_path):
     config = DiagnosticConfig(judge_cache=str(tmp_path / "cache.json"))
     assert isinstance(build_judge(config), LLMJudge)
-    assert build_judge(config).assessment_mode == "stage"
 
 
 @pytest.mark.parametrize("key", ["reference_answer", "gold", "expected_answer", "fault_type"])
@@ -62,48 +59,14 @@ def test_complete_corpus_contract(trace, change):
         trace_artifacts(trace)
 
 
-def test_split_is_deterministic():
-    executions = [{"run_id": str(i), "query": f"Query {i}"} for i in range(20)]
-    first = split_executions(executions, 0.3, "seed")
-    second = split_executions(list(reversed(executions)), 0.3, "seed")
-    assert {row["run_id"] for row in first[1]} == {row["run_id"] for row in second[1]}
-
-
-def test_evaluation_scores_category_and_stage(make_engine, trace):
-    from rag_diagnostic.labels import ExecutionLabel
-
-    engine, _ = make_engine(report(trace, [("FP5", "generation", ["query", "generation.answer"])]))
-    trace["run_id"] = "format"
-    labels = {
-        "format": ExecutionLabel(
-            "format", frozenset({"generation"}), "wrong_format", frozenset({"FP5"})
-        )
-    }
-    scored = evaluate_traces([trace], labels, engine)
-    assert scored["accuracy_overall"] == 1
-    labels["format"] = ExecutionLabel(
-        "format", frozenset({"generation"}), "wrong_label", frozenset({"FP7"})
-    )
-    scored = evaluate_traces([trace], labels, engine)
-    assert scored["accuracy_overall"] == 0
-    assert scored["incorrect_runs"][0]["true_categories"] == "FP7"
-    assert "| Fault type |" in render_report(scored)
-
-
-def test_label_categories_are_optional(tmp_path):
-    path = tmp_path / "labels.jsonl"
-    path.write_text('{"run_id":"a","stages":[],"failure_categories":[]}\n')
-    assert load_labels(path)["a"].categories == frozenset()
-
-
 def test_cache_identity_includes_model_prompt_and_schema(tmp_path, trace):
     cache = tmp_path / "judge.json"
-    client = FakeClient(report(trace))
-    first = LLMJudge("pinned-v1", cache, client, assessment_mode="legacy_fp")
+    client = FakeClient(judge_reply())
+    first = LLMJudge("pinned-v1", cache, client)
     first.evaluate_trace({"trace": trace})
     first.evaluate_trace({"trace": trace})
     assert client.calls == 1
-    second = LLMJudge("pinned-v2", cache, client, assessment_mode="legacy_fp")
+    second = LLMJudge("pinned-v2", cache, client)
     second.evaluate_trace({"trace": trace})
     assert client.calls == 2
     second.VERSION += 1
@@ -124,7 +87,7 @@ def test_cache_identity_includes_model_prompt_and_schema(tmp_path, trace):
 )
 def test_invalid_config(settings):
     with pytest.raises(ValueError):
-        DiagnosticConfig(**settings, assessment_mode="legacy_fp")
+        DiagnosticConfig(**settings)
 
 
 def test_removed_matching_config_is_rejected(tmp_path):
@@ -134,52 +97,13 @@ def test_removed_matching_config_is_rejected(tmp_path):
         DiagnosticConfig.from_file(path)
 
 
-def test_trace_evaluation_does_not_send_labels_to_judge(make_engine, trace):
-    from rag_diagnostic.evaluate import evaluate_traces
-    from rag_diagnostic.labels import ExecutionLabel
-
-    trace["run_id"] = "case-1"
-    engine, client = make_engine(
-        report(trace, [("FP5", "generation", ["query", "generation.answer"])])
-    )
-    labels = {
-        "case-1": ExecutionLabel(
-            "case-1", frozenset({"generation"}), "SECRET_LABEL", frozenset({"FP5"})
-        )
-    }
-    scored = evaluate_traces([trace], labels, engine)
-    assert scored["accuracy_overall"] == 1
-    assert "SECRET_LABEL" not in client.requests[0]["contents"]
-
-
-def test_duplicate_trace_ids_are_rejected(make_engine, trace):
-    from rag_diagnostic.evaluate import evaluate_traces
-    from rag_diagnostic.labels import ExecutionLabel
-
-    trace["run_id"] = "case-1"
-    engine, _ = make_engine(report(trace))
-    with pytest.raises(ValueError, match="unique"):
-        evaluate_traces(
-            [trace, trace], {"case-1": ExecutionLabel("case-1", frozenset(), "none")}, engine
-        )
-
-
-def test_unknown_category_labels_are_rejected():
-    from rag_diagnostic.labels import ExecutionLabel
-
-    with pytest.raises(ValueError):
-        ExecutionLabel.from_dict(
-            {"run_id": "a", "stages": ["generation"], "failure_categories": ["FP8"]}
-        )
-
-
 def test_original_pipeline_settings_are_recorded(make_engine, trace):
     trace["pipeline"] = {
         "name": "external",
         "revision": "external-commit",
         "settings": {"top_k": 1},
     }
-    engine, client = make_engine(report(trace))
+    engine, client = make_engine(judge_reply())
     verdict = engine.diagnose(trace)
     assert verdict.run.pipeline == trace["pipeline"]
     assert json.loads(client.requests[0]["contents"])["pipeline"] == trace["pipeline"]

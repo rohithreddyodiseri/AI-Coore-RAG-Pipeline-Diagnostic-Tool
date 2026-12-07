@@ -103,7 +103,10 @@ class RAGPipeline:
         documents: Iterable[Document],
         reset: bool = False,
         progress: Callable[[int], None] | None = None,
+        *,
+        split_offset: Callable[[Document], int | None] | None = None,
     ) -> int:
+        """Build an index, optionally applying a controlled boundary inside a document."""
         from langchain_text_splitters import RecursiveCharacterTextSplitter
 
         telemetry = IndexTelemetry(self.settings)
@@ -141,9 +144,22 @@ class RAGPipeline:
 
         for document in documents:
             telemetry.parsed(document)
-            for chunk_number, split in enumerate(splitter.create_documents([document.text])):
-                text = split.page_content
-                start = split.metadata["start_index"]
+            offset = split_offset(document) if split_offset is not None else None
+            if offset is None:
+                slices = [
+                    (split.metadata["start_index"], split.page_content)
+                    for split in splitter.create_documents([document.text])
+                ]
+            else:
+                if (
+                    type(offset) is not int
+                    or not 0 < offset < len(document.text)
+                    or not document.text[:offset].strip()
+                    or not document.text[offset:].strip()
+                ):
+                    raise ValueError("A forced split must leave nonempty text on both sides")
+                slices = [(0, document.text[:offset]), (offset, document.text[offset:])]
+            for chunk_number, (start, text) in enumerate(slices):
                 metadata = {
                     **document.metadata,
                     "chunk": chunk_number,
@@ -226,7 +242,14 @@ class RAGPipeline:
         return self.search(query, self.settings.top_k)
 
     def assemble_context(self, query: str, results: list[SearchResult]) -> str:
-        return "\n\n".join(f"[{n}] {result.text}" for n, result in enumerate(results, start=1))
+        context = "\n\n".join(f"[{n}] {result.text}" for n, result in enumerate(results, start=1))
+        events = self._active_trace.get()
+        if events is not None:
+            events.record(
+                "context_boundary", {},
+                outputs={"pre_truncation": context, "post_truncation": context},
+            )
+        return context
 
     def context_sources(self, results: list[SearchResult]) -> list[SearchResult]:
         return results
@@ -266,6 +289,43 @@ class RAGPipeline:
         except (OSError, ValueError, KeyError) as error:
             metadata["index_snapshot"] = {"status": "unavailable", "error": type(error).__name__}
         return metadata
+
+    def _emit_index_snapshot(self, query: str, metadata: dict[str, Any]) -> None:
+        """Attach captured index observations to this query's OTLP trace."""
+        from rag_diagnostic.telemetry import hydrate_index_artifacts
+        from rag_pipeline.telemetry import capture_content, inspection_note, stage_span
+
+        if not capture_content():
+            inspection_note("Index evidence unavailable: RAG_TRACE_CONTENT is disabled.")
+            return
+        reference = metadata.get("index_snapshot")
+        if not reference:
+            inspection_note(
+                "Index evidence unavailable: no saved build snapshot for this collection. "
+                "Build the index with telemetry enabled to capture upstream stages."
+            )
+            return
+        snapshot = hydrate_index_artifacts(
+            {"query": query, "pipeline": metadata, "stages": {}},
+            Path(reference.get("artifact_root", self.settings.diagnostics_dir)),
+        )
+        if "inspection_errors" in snapshot:
+            for note in snapshot["inspection_errors"]:
+                inspection_note(note)
+            return
+        run_id = snapshot["index_manifest"]["run_id"]
+        with stage_span("corpus", recorded_at="index_build", index_run_id=run_id) as span:
+            span.output(snapshot["corpus"])
+        for name in ("parsing", "chunking", "document_embedding", "indexing"):
+            stage = snapshot["stages"][name]
+            with stage_span(
+                name,
+                input_data={"configuration": stage["configuration"]}
+                if name == "document_embedding" else None,
+                recorded_at="index_build",
+                index_run_id=run_id,
+            ) as span:
+                span.output(stage["output_data"], complete=stage.get("complete"))
 
     def execute(
         self, query: str, *, failure_reason: str | None = None
@@ -308,6 +368,7 @@ class RAGPipeline:
         )
         token = self._active_trace.set(events)
         try:
+            self._emit_index_snapshot(query, metadata)
             results = events.capture(
                 "retrieval",
                 {
@@ -322,12 +383,11 @@ class RAGPipeline:
             retrieved = self._serialize_results(results)
 
             def build_prompt() -> dict[str, Any]:
+                from rag_pipeline.telemetry import stage_span
+
                 sources = self.context_sources(results)
                 selected_ids = {r.chunk_id for r in sources}
-                events.record(
-                    "selection",
-                    {},
-                    outputs={
+                decisions = {
                         "complete": True,
                         "candidate_count": len(results),
                         "selected_count": len(sources),
@@ -344,8 +404,10 @@ class RAGPipeline:
                         ],
                         "similarity_filter": "not_used",
                         "token_budget_filter": "not_used",
-                    },
-                )
+                    }
+                with stage_span("selection", input_data=retrieved) as selection_span:
+                    events.record("selection", {}, outputs=decisions)
+                    selection_span.output(decisions)
                 context = self.assemble_context(query, sources)
                 return {
                     "instructions": self.generation_instructions,

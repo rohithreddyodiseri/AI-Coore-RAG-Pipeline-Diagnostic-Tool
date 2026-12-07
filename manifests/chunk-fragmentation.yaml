@@ -1,0 +1,8 @@
+version: 1
+document_id: irrigation-operating-note
+title: Greenhouse operating note
+passage: >-
+  For greenhouse irrigation the north cistern may supply water,
+  but only while the tank pressure exceeds 42 kilopascals.
+split_before: " but only while"
+query: Which cistern can supply greenhouse irrigation, and what exact tank-pressure condition applies?

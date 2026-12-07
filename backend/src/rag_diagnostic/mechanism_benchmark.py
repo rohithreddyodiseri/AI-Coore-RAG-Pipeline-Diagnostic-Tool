@@ -2,12 +2,17 @@
 
 import hashlib
 import json
+import math
+from collections import Counter, defaultdict
 from dataclasses import replace
 from pathlib import Path
 
 from rag_diagnostic.diagnostic_engine import DiagnosticEngine
+from rag_diagnostic.judge import build_judge
 from rag_diagnostic.mechanism_cases import build_cases
 from rag_diagnostic.mechanisms import MECHANISM_STAGE, VERSION
+
+DEFAULT_REQUEST_INTERVAL_SECONDS = 7.0
 
 
 def _write(path, data):
@@ -61,6 +66,10 @@ def summarize(rows):
     controls = [r for r in rows if r["kind"] == "control"]
     expected_sets = [set(r["expected_faults"]) for r in rows]
     predicted_sets = [set(r["predicted_faults"]) for r in rows]
+    single_faults = defaultdict(list)
+    for row in rows:
+        if row["kind"] == "fault":
+            single_faults[row["expected_root"]["mechanism"]].append(row)
     mechanism_metrics = {}
     for mechanism in MECHANISM_STAGE:
         support = sum(mechanism in expected for expected in expected_sets)
@@ -96,13 +105,17 @@ def summarize(rows):
             for r in rows
         ],
         per_mechanism={
-            r["expected_root"]["mechanism"]: dict(
-                root_correct=r["root_correct"],
-                target_correct=r["target_correct"],
-                status=r["status"],
+            mechanism: dict(
+                attempted=len(group),
+                errors=sum("error" in r for r in group),
+                root_correct=sum(r["root_correct"] for r in group),
+                target_correct=sum(r["target_correct"] for r in group),
+                primary_accuracy=ratio(sum(r["root_correct"] for r in group), len(group)),
+                stage_accuracy=ratio(sum(r["stage_correct"] for r in group), len(group)),
+                suite_accuracy=ratio(sum(r["correct"] for r in group), len(group)),
+                status_counts=dict(Counter(r["status"] for r in group)),
             )
-            for r in rows
-            if r["kind"] == "fault"
+            for mechanism, group in single_faults.items()
         },
     )
 
@@ -116,9 +129,16 @@ def run_mechanism_suite(
     prepare_only=False,
     resume=False,
     replay_dir=None,
+    cases_path=None,
+    request_interval_seconds=DEFAULT_REQUEST_INTERVAL_SECONDS,
 ):
-    if config.assessment_mode != "stage":
-        raise ValueError("Technical mechanism suite requires assessment_mode='stage'")
+    if (
+        not math.isfinite(request_interval_seconds)
+        or not 0 <= request_interval_seconds <= 60
+    ):
+        raise ValueError("Benchmark request interval must be between 0 and 60 seconds")
+    if replay_dir and cases_path:
+        raise ValueError("Choose either a case manifest or a replay directory")
     output = Path(output_dir).resolve()
     if replay_dir:
         source = Path(replay_dir).resolve()
@@ -128,7 +148,7 @@ def run_mechanism_suite(
             for case in expectations
         ]
     else:
-        cases = build_cases()
+        cases = build_cases(cases_path)
     if mechanisms:
         cases = [
             c
@@ -153,7 +173,13 @@ def run_mechanism_suite(
         return dict(
             mode="technical_mechanisms", status="prepared", attempted=len(cases), cases=labels
         )
-    engine = DiagnosticEngine(replace(config, runs_dir=str(output / "diagnostic")), judge=judge)
+    config = replace(config, runs_dir=str(output / "diagnostic"))
+    engine = DiagnosticEngine(
+        config,
+        judge=judge if judge is not None else build_judge(
+            config, min_request_interval_seconds=request_interval_seconds
+        ),
+    )
     source_hash = hashlib.sha256()
     for path in sorted(Path(__file__).parent.rglob("*.py")):
         source_hash.update(path.name.encode())
@@ -202,6 +228,8 @@ def run_mechanism_suite(
                 error=dict(type=type(error).__name__, message=str(error)),
             )
         row.update(identity=identity, trace_path=label["trace_path"])
+        if "scenario_id" in case:
+            row["scenario_id"] = case["scenario_id"]
         _write(checkpoint, row)
         rows.append(row)
     report = dict(
@@ -212,6 +240,7 @@ def run_mechanism_suite(
         evidence_scope="Controlled captured boundary interventions, not production-domain accuracy",
         judge=engine.judge.describe(),
         config=engine.config.to_dict(),
+        min_request_interval_seconds=request_interval_seconds,
         source_sha256=source_hash.hexdigest(),
         cases=rows,
         **summarize(rows),

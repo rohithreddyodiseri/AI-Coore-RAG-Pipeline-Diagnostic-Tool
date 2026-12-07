@@ -41,14 +41,15 @@ def test_healthy_query_normalizes_to_valid_record(make_pipeline, spans, monkeypa
     assert record["query"] == "How can retrieval improve?"
     assert record["final_answer"] == "Use hybrid search and reranking."
     assert set(record["stages"]) == {
-        "query_embedding", "retrieval", "reranking", "context_assembly", "generation"
+        "query_embedding", "retrieval", "reranking", "selection",
+        "context_assembly", "generation"
     }  # fmt: skip
     assert record["stages"]["reranking"] == {"status": "not_used"}
     retrieval = record["stages"]["retrieval"]
     assert retrieval["k"] == 5 and retrieval["status"] == "completed"
     assert [c["chunk_id"] for c in retrieval["output_data"]] == ["chunk-a", "chunk-b"]
     assert record["stages"]["generation"]["output_data"] == "Use hybrid search and reranking."
-    assert "inspection_errors" not in record
+    assert any("no saved build snapshot" in note for note in record["inspection_errors"])
 
 
 def test_generation_failure_is_flagged_and_keeps_error_type(make_pipeline, spans, monkeypatch):
@@ -86,8 +87,8 @@ def test_spans_split_across_batches_and_repeated_are_counted_once(make_pipeline,
 
     records = normalize([second, first, copy.deepcopy(first)])
     assert len(records) == 1
-    assert len(records[0]["stages"]) == 5
-    assert "inspection_errors" not in records[0]
+    assert len(records[0]["stages"]) == 6
+    assert any("RAG_TRACE_CONTENT is disabled" in note for note in records[0]["inspection_errors"])
 
 
 def test_base64_ids_are_accepted(make_pipeline, spans):
@@ -99,7 +100,7 @@ def test_base64_ids_are_accepted(make_pipeline, spans):
                 span[key] = base64.b64encode(bytes.fromhex(span[key])).decode()
     [record] = normalize(request)
     assert_valid(record)
-    assert len(record["stages"]) == 5
+    assert len(record["stages"]) == 6
 
 
 # ---- hand-built traces for the evidence rules in the producer contract

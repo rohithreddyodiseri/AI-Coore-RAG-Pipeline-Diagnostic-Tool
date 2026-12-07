@@ -6,9 +6,10 @@ from dataclasses import asdict
 
 from rag_diagnostic.adapter import PipelineAdapter
 from rag_diagnostic.config import DiagnosticConfig
-from rag_diagnostic.diagnostic_engine import DiagnosticEngine, Verdict  # noqa: F401
+from rag_diagnostic.diagnostic_engine import DiagnosticEngine
 from rag_diagnostic.judge import Judge
 from rag_diagnostic.runlog import RunRecord
+from rag_diagnostic.stage_diagnosis import StageVerdict
 
 
 class Diagnoser:
@@ -17,7 +18,7 @@ class Diagnoser:
         self.engine = DiagnosticEngine(config, judge)
         self.judge = self.engine.judge
 
-    def diagnose(self, query: str, adapter: PipelineAdapter) -> Verdict:
+    def diagnose(self, query: str, adapter: PipelineAdapter) -> StageVerdict:
         run_id = None
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query must be a nonempty string")

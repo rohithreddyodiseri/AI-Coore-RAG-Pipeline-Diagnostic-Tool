@@ -5,7 +5,7 @@ import json
 from dataclasses import replace
 
 import pytest
-from conftest import FakeClient, cite, report, sample_trace
+from conftest import FakeClient, judge_reply, sample_trace
 
 from rag_diagnostic.config import DiagnosticConfig
 from rag_diagnostic.diagnostic_engine import DiagnosticEngine, trace_artifacts
@@ -89,33 +89,20 @@ def indexed_pipeline(tmp_path, monkeypatch):
     return pipeline
 
 
-def semantic_judge(request):
-    artifacts = json.loads(request["contents"])["artifacts"]
-    result = report(sample_trace())
-    result["failure_category"], result["primary_fault_stage"] = "FP5", "generation"
-    result["evaluations"][4] = {
-        "category": "FP5",
-        "status": "fault",
-        "stage": "generation",
-        "confidence": 0.93,
-        "rationale": "The query requests JSON; generation emitted a prose sentence.",
-        "evidence": [cite(artifacts, "query"), cite(artifacts, "generation.answer")],
-        "contributing_stages": [],
-    }
-    return result
+def semantic_judge(_):
+    return judge_reply("OUTPUT_FORMAT_VIOLATION", "query", "generation.answer")
 
 
 def ingestor(tmp_path, reply=semantic_judge):
     config = DiagnosticConfig(
         runs_dir=str(tmp_path / "reports"),
         judge_cache=str(tmp_path / "judge.json"),
-        assessment_mode="legacy_fp",
     )
     client = FakeClient(reply)
     return TelemetryIngestor(
         DiagnosticEngine(
             config,
-            LLMJudge(config.judge_model, config.judge_cache, client, assessment_mode="legacy_fp"),
+            LLMJudge(config.judge_model, config.judge_cache, client),
         )
     ), client
 
@@ -147,7 +134,7 @@ def test_emitted_run_ingests_index_and_corpus_without_reexecution(indexed_pipeli
     pipeline.execute = lambda query: pytest.fail("ingestion must not execute a pipeline")
     consumer, client = ingestor(tmp_path)
     verdict, destination = consumer.ingest(pipeline.last_trace_path)
-    assert verdict.failure_category == "FP5"
+    assert verdict.root_cause["mechanism"] == "OUTPUT_FORMAT_VIOLATION"
     assert verdict.run_id == native["run_id"]
     assert destination.exists()
     assert (
@@ -224,7 +211,7 @@ def test_external_json_trace_requires_no_pipeline_adapter(tmp_path):
     consumer, client = ingestor(tmp_path)
     results = consumer.poll(tmp_path)
     assert results[0][0].run_id == "external-execution"
-    assert results[0][0].failure_category == "FP5"
+    assert results[0][0].root_cause["mechanism"] == "OUTPUT_FORMAT_VIOLATION"
     assert client.calls == 1
 
 
@@ -296,7 +283,7 @@ def test_ingest_cli_and_flag_cli_use_saved_execution(
     assert json.loads(capsys.readouterr().out)["flagged"]
     monkeypatch.setattr(cli, "DiagnosticEngine", lambda config: consumer.engine)
     cli.main(["ingest", "--trace", str(pipeline.last_trace_path), "--json"])
-    assert json.loads(capsys.readouterr().out)["failure_category"] == "FP5"
+    assert json.loads(capsys.readouterr().out)["failure_mechanism"] == "OUTPUT_FORMAT_VIOLATION"
 
 
 def test_watch_once_cli_consumes_flagged_run(indexed_pipeline, tmp_path, monkeypatch, capsys):
@@ -308,7 +295,7 @@ def test_watch_once_cli_consumes_flagged_run(indexed_pipeline, tmp_path, monkeyp
     cli.main(
         ["watch", "--trace-dir", str(indexed_pipeline.settings.diagnostics_dir), "--once", "--json"]
     )
-    assert json.loads(capsys.readouterr().out)["failure_category"] == "FP5"
+    assert json.loads(capsys.readouterr().out)["failure_mechanism"] == "OUTPUT_FORMAT_VIOLATION"
     assert client.calls == 1
     cli.main(
         ["watch", "--trace-dir", str(indexed_pipeline.settings.diagnostics_dir), "--once", "--json"]
@@ -375,7 +362,7 @@ def test_judge_views_share_a_bounded_text_budget(make_engine):
     payload["stages"]["chunking"] = {
         "output_data": [{"chunk_id": "d:0", "doc_id": "d", "text": "chunk " * 1000}]
     }
-    engine, client = make_engine(report(sample_trace()), corpus_budget_chars=300)
+    engine, client = make_engine(judge_reply(), corpus_budget_chars=300)
     verdict = engine.diagnose(payload)
     artifacts = json.loads(client.requests[0]["contents"])["artifacts"]
     source_text = [

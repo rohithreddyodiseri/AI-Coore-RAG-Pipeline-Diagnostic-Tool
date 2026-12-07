@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 
-STAGES = frozenset({"query_embedding", "retrieval", "reranking", "context_assembly", "generation"})
+STAGES = frozenset({
+    "corpus", "parsing", "chunking", "document_embedding", "indexing",
+    "query_embedding", "retrieval", "reranking", "selection",
+    "context_assembly", "generation",
+})
 FINAL_STATES = ("completed", "failed")
 
 
@@ -106,6 +110,7 @@ def normalize_execution(root_id, spans, service_name, validator):
         if isinstance(value, str) and (field != "query" or value.strip()):
             envelope[field] = value
     reason = root_attrs.get("rag.failure.reason")
+    notes.extend(root_attrs.get("rag.inspection_errors", []))
     if isinstance(reason, str):
         envelope["failure_signal"]["reason"] = reason
 
@@ -127,6 +132,7 @@ def normalize_execution(root_id, spans, service_name, validator):
             continue
         span = spans_for_stage[0]
         fields = attrs[span.span_id]
+        notes.extend(f"{name}: {note}" for note in fields.get("rag.inspection_errors", []))
         stage_status = fields.get("rag.stage.status")
         if stage_status not in FINAL_STATES:
             notes.append(f"{name}: missing or invalid stage status.")
@@ -136,6 +142,10 @@ def normalize_execution(root_id, spans, service_name, validator):
             "span_id": span.span_id.hex(),
             "duration_ms": (span.end_time_unix_nano - span.start_time_unix_nano) / 1_000_000,
         }
+        if fields.get("rag.stage.recorded_at") == "index_build":
+            stage["recorded_at"] = "index_build"
+            if isinstance(fields.get("rag.stage.index_run_id"), str):
+                stage["index_run_id"] = fields["rag.stage.index_run_id"]
         stages[name] = stage
         cutoff = fields.get("rag.stage.k")
         if name in {"retrieval", "reranking"} and type(cutoff) is int and cutoff > 0:
@@ -144,6 +154,18 @@ def normalize_execution(root_id, spans, service_name, validator):
         if stage_status == "failed" and isinstance(error, str):
             stage["error"] = {"type": error}
         _add_evidence(fields, stage, envelope, name, validator, notes)
+        if "output_data" in stage and isinstance(fields.get("rag.stage.complete"), bool):
+            stage["complete"] = fields["rag.stage.complete"]
+        if name == "context_assembly" and isinstance(stage.get("output_data"), dict):
+            for key in ("pre_truncation", "post_truncation"):
+                if isinstance(stage["output_data"].get(key), str):
+                    stage[key] = stage["output_data"][key]
+        if name in ("document_embedding", "query_embedding") and isinstance(
+            stage.get("input_data"), dict
+        ):
+            stage["configuration"] = stage["input_data"].get("configuration", {})
+        if name == "corpus" and isinstance(stage.get("output_data"), dict):
+            envelope["corpus"] = stage["output_data"]
 
     bypassed = root_attrs.get("rag.stages.not_used")
     if isinstance(bypassed, list):

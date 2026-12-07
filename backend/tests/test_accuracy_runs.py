@@ -54,7 +54,7 @@ def test_admin_run_persists_real_scores_and_is_tenant_scoped(tmp_path, monkeypat
         )
         metrics = run["report"]["mechanism_metrics"]
         assert set(metrics) == set(MECHANISM_STAGE)
-        assert metrics["OUTPUT_FORMAT_VIOLATION"]["support"] == 2
+        assert metrics["OUTPUT_FORMAT_VIOLATION"]["support"] == 11
         assert metrics["OUTPUT_FORMAT_VIOLATION"]["precision"] == 1
         assert metrics["EMBEDDING_MISMATCH"]["precision"] is None
         assert metrics["EMBEDDING_MISMATCH"]["recall"] == 0

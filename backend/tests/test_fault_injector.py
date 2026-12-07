@@ -258,7 +258,7 @@ def test_runtime_plans_preserve_corpus_and_capture_boundaries(tmp_path, dataset,
         apply_runtime_fault(plan, context="Missing evidence")
 
 
-def test_example_manifest_covers_all_seven_categories():
+def test_example_manifest_covers_supported_injections():
     from pathlib import Path
 
     from rag_pipeline.fault_injector import STAGES

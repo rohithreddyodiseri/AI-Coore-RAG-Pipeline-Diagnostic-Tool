@@ -110,14 +110,16 @@ def test_cli_flag_logs_live_and_resumed_execution(tmp_path, monkeypatch, capsys)
         "OUTPUT_FORMAT_VIOLATION",
         "--output-dir",
         str(tmp_path / "run"),
+        "--request-interval-seconds",
+        "0",
         "--log-llm",
     ]
     main(args)
     captured = capsys.readouterr()
-    assert "Technical cases: 1" in captured.out
+    assert "Technical cases: 10; errors: 0" in captured.out
     assert "GEMINI JUDGE INPUT" not in captured.out
     assert events(captured.err)[0]["source"] == "Gemini API"
     assert "GEMINI JUDGE VALIDATED VERDICT" in captured.err
     main([*args, "--resume"])
     assert events(capsys.readouterr().err)[0]["source"] == "saved_verdict (no API call)"
-    assert client.calls == 1
+    assert client.calls == 10

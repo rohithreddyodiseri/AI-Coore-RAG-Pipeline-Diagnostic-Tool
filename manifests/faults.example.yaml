@@ -7,7 +7,7 @@ test_cases:
     failure_type: missing_content
     source_document: "2410.14077v2"
 
-  # FP2: Move relevant indexed evidence below the retrieval cutoff.
+  # Move relevant indexed evidence below the retrieval cutoff.
   - query_id: "9199173b-3ed1-4118-88cd-1713fc5fa8a7"
     failure_type: missed_top_ranked
     retrieval_top_k: 5
@@ -15,7 +15,7 @@ test_cases:
       mode: runtime
       evidence_quote: 'Specifically, it has been found that both $\alpha$ and $\beta$ decrease with increasing heterogeneity in the effective microbial death rate. In contrast, both $\alpha$ and $\beta$ increase when increasing the expectation of the effective microbial death rate.'
 
-  # FP3: Remove the retrieved feature-selection section at context assembly.
+  # Remove the retrieved feature-selection section at context assembly.
   # The indexed excerpt stays intact.
   - query_id: "a045b4ee-2986-41ce-983e-50cac2d94421"
     failure_type: not_in_context
@@ -23,7 +23,7 @@ test_cases:
     injection_config:
       evidence_quote: "Traditional feature selection methods for classification use data from all classes to select features for each class."
 
-  # FP4: Leave the fact in context and return an answer that misses it.
+  # Leave the fact in context and return an answer that misses it.
   - query_id: "283afa84-f0c8-40a7-a6f1-fb2a6b97c761"
     failure_type: not_extracted
     injection_config:
@@ -31,7 +31,7 @@ test_cases:
       evidence_quote: 'The only data required to fully characterize an StQP is the data matrix Q. However, in many applications the matrix Q is uncertain. StQPs with uncertain data have been explored in the literature. One of the most natural ways to deal with uncertain objective functions is via robust optimization [2].'
       response: "The context does not explain how uncertainty affects the problem."
 
-  # FP5: The caller must send this explicit format instruction to generation.
+  # The caller must send this explicit format instruction to generation.
   # Replace its response with prose that violates the JSON-only requirement.
   - query_id: "947fbbd3-465b-48ad-bc13-068dd830b215"
     failure_type: wrong_format
@@ -40,7 +40,7 @@ test_cases:
       evidence_quote: 'We calculate the mean of each feature across all $N$ imagined continuations for a given chapter. This represents the average expected future state of the narrative.'
       response: "For each chapter, take the mean of each feature across all imagined continuations."
 
-  # FP6: Replace the detailed technical answer with a deliberately vague answer.
+  # Replace the detailed technical answer with a deliberately vague answer.
   - query_id: "ea187e37-7dd4-4bcb-9986-f0471c3b93c6"
     failure_type: incorrect_specificity
     injection_config:
@@ -48,7 +48,7 @@ test_cases:
       evidence_quote: "In a more general setting, we can observe in Figure 4 that once the closer mode is reached, the path seems to evolve the particle weights, which is problematic for Langevin dynamics."
       response: "They are difficult because the paths are complex."
 
-  # FP7: Ask two explicit parts and return an answer to only the first.
+  # Ask two explicit parts and return an answer to only the first.
   - query_id: "f210906a-b4a4-4b97-84df-106214024650"
     failure_type: incomplete_answer
     retrieval_top_k: 16

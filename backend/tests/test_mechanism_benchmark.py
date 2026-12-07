@@ -1,10 +1,13 @@
 """Fixture boundary integrity and independent benchmark scoring."""
 
 import json
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
+from conftest import FakeClient
 
+import gemini_client
 from rag_diagnostic.config import DiagnosticConfig
 from rag_diagnostic.judge import JudgeResponse
 from rag_diagnostic.mechanism_benchmark import run_mechanism_suite, score, summarize
@@ -34,6 +37,7 @@ KEYS = {
         "boundary.generation",
     ],
     "INCORRECT_EVIDENCE_EXTRACTION": [
+        "query",
         "generation.delivered_context",
         "generation.answer",
         "boundary.generation",
@@ -50,7 +54,7 @@ KEYS = {
 }
 
 
-def hypothesis(mechanisms):
+def hypothesis(mechanisms, trace=None):
     rows = [unknown(m, "insufficient evidence") for m in MECHANISM_STAGE]
     for row in rows:
         if row["mechanism"] in mechanisms:
@@ -61,6 +65,12 @@ def hypothesis(mechanisms):
                 unresolved_questions=[],
                 evidence=[dict(artifact_id=k, span_id=0) for k in KEYS[row["mechanism"]]],
             )
+            if row["mechanism"] == "INCORRECT_EVIDENCE_EXTRACTION":
+                delivered = trace["stages"]["generation"]["input_data"]["delivered_context"]
+                row["delivered_fact"] = delivered.partition(". ")[0]
+            elif row["mechanism"] == "PARTIAL_EVIDENCE_EXTRACTION":
+                delivered = trace["stages"]["generation"]["input_data"]["delivered_context"]
+                row["delivered_fact"] = delivered.removeprefix(trace["final_answer"]).strip()
     return dict(evaluations=rows)
 
 
@@ -70,7 +80,7 @@ def hypothesis(mechanisms):
 def test_every_injection_has_valid_boundary_evidence(case):
     trace = case["trace"]
     artifacts, _ = reconstruct(trace)
-    rows = validate(hypothesis(case["expected_faults"]), artifacts, trace, 0.7)
+    rows = validate(hypothesis(case["expected_faults"], trace), artifacts, trace, 0.7)
     for mechanism in case["expected_faults"]:
         row = next(r for r in rows if r["mechanism"] == mechanism)
         assert row["status"] == "FAULT", row
@@ -82,9 +92,15 @@ def test_every_injection_has_valid_boundary_evidence(case):
 def test_coverage_reproducibility_and_labels_are_separate(tmp_path):
     assert build_cases() == build_cases()
     cases = build_cases()
-    assert {c["expected_root"]["mechanism"] for c in cases if c["kind"] == "fault"} == set(
-        MECHANISM_STAGE
-    )
+    assert Counter(c["expected_root"]["mechanism"] for c in cases if c["kind"] == "fault") == {
+        mechanism: 10 for mechanism in MECHANISM_STAGE
+    }
+    assert Counter(c["kind"] for c in cases) == {"fault": 160, "multi_fault": 1, "control": 2}
+    assert len({c["trace"]["run_id"] for c in cases}) == len(cases)
+    assert len({
+        json.dumps({k: v for k, v in c["trace"].items() if k != "run_id"}, sort_keys=True)
+        for c in cases if c["kind"] == "fault"
+    }) == 160
     result = run_mechanism_suite(tmp_path / "prepared", DiagnosticConfig(), prepare_only=True)
     assert result["status"] == "prepared"
     assert not (tmp_path / "prepared/diagnostic").exists()
@@ -114,12 +130,49 @@ def test_actual_engine_scoring_resume_and_replay(tmp_path):
         destination, config, judge=judge, mechanisms=["EMBEDDING_MISMATCH"]
     )
     assert report["primary_accuracy"] == 1 and report["suite_accuracy"] == 1
+    stats = report["per_mechanism"]["EMBEDDING_MISMATCH"]
+    assert stats["attempted"] == stats["root_correct"] == 10
+    assert stats["primary_accuracy"] == 1
+    assert report["mechanism_metrics"]["EMBEDDING_MISMATCH"]["support"] == 10
     run_mechanism_suite(
         destination, config, judge=judge, mechanisms=["EMBEDDING_MISMATCH"], resume=True
     )
-    assert judge.calls == 1
+    assert judge.calls == 10
     replay = run_mechanism_suite(tmp_path / "replay", config, judge=judge, replay_dir=destination)
-    assert replay["primary_accuracy"] == 1 and judge.calls == 2
+    assert replay["primary_accuracy"] == 1 and judge.calls == 20
+
+
+def test_benchmark_paces_api_attempts_and_skips_delay_on_cache_hits(tmp_path, monkeypatch):
+    time = 0.0
+    starts = []
+
+    def sleep(seconds):
+        nonlocal time
+        time += seconds
+
+    def reply(_):
+        starts.append(time)
+        if len(starts) == 1:
+            error = RuntimeError("Temporary service failure")
+            error.code = 503
+            raise error
+        return hypothesis(["EMBEDDING_MISMATCH"])
+
+    client = FakeClient(reply)
+    monkeypatch.setattr(gemini_client, "time", SimpleNamespace(monotonic=lambda: time, sleep=sleep))
+    monkeypatch.setattr(gemini_client, "_LAST_REQUEST", None)
+    monkeypatch.setattr(gemini_client.GeminiInferenceEngine, "_get_client", lambda self: client)
+    config = DiagnosticConfig(judge_cache=str(tmp_path / "judge-cache.json"))
+    options = dict(mechanisms=["EMBEDDING_MISMATCH"], request_interval_seconds=9)
+    output = tmp_path / "run"
+    report = run_mechanism_suite(output, config, **options)
+    assert report["errors"] == 0
+    assert starts == list(range(0, 91, 9))
+    # Re-run one diagnosis without its runner checkpoint to exercise the judge cache.
+    next((output / "results").glob("*.json")).unlink()
+    run_mechanism_suite(output, config, resume=True, **options)
+    assert len(starts) == 11
+    assert time == 90
 
 
 def test_abstention_errors_and_false_contributors_are_penalized():

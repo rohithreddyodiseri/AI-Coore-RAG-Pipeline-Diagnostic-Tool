@@ -1,11 +1,56 @@
 # Technical mechanism benchmark
 
+## Reproduce chunk fragmentation in the reference pipeline
+
+Use [the experiment manifest](../manifests/chunk-fragmentation.yaml) to set the
+source passage, query, and a unique `split_before` substring inside the passage.
+Choose a split between two facts or clauses the query needs. The script builds
+separate Chroma collections in a new directory from the same document. One
+collection stores the passage intact. The other splits at that exact character
+offset with zero overlap. Both use the same embedding model and top-1 retrieval.
+
+From the project root, run:
+
+```bash
+RAG_TRACE_CONTENT=1 .venv/bin/python -m rag_pipeline.chunk_fragmentation_demo \
+  --manifest manifests/chunk-fragmentation.yaml \
+  --output-dir data/fault_runs/chunk-fragmentation-live \
+  --ask
+```
+
+Use a new output directory for each run. Omit `--ask` to build both indexes
+without generating answers. With `--ask`, the script runs real generation for
+both collections, flags the split run for review, and verifies both saved traces.
+The trace contains the normalized passage, adjacent chunk IDs and offsets,
+retrieval results, and the exact context sent to generation. Gemini sees the
+split run's observed evidence. The intact run is a comparison for the experimenter.
+
+With OTLP configured, the flagged run appears in the diagnostic UI. You can
+also use the printed `variant_b` trace path for local diagnosis:
+
+```bash
+.venv/bin/rag-diagnose ingest \
+  --trace /path/to/variant-b-trace.jsonl \
+  --config configs/diagnostic.json --json
+```
+
+The split and top-1 context loss are reproducible. The grounded answer and the
+judge's attribution depend on the model outputs.
+
+## Judge accuracy suite
+
 The default `fault-test-runner` assesses the stage-based diagnostic engine using
-controlled captured executions. It includes one case for each of the 15 technical
-mechanisms, one operational exception, one multi-fault case, and two controls:
-19 executions in total. Cases have deterministic IDs and complete recorded
-boundary facts for the injected mechanism. The suite runs the real engine,
-Gemini judge, citation validation, and root-cause attribution.
+controlled captured executions. The default suite runs ten cases for each of the
+15 technical mechanisms and ten for the operational fallback. One multi-fault
+case and two controls bring the total to 163. The suite runs the production
+engine, Gemini judge, citation validation, and root-cause attribution.
+
+The [YAML manifest](../backend/src/rag_diagnostic/mechanism-cases.yaml) defines
+ten source and query scenarios, the mechanisms applied to each scenario, and the
+supplemental cases. It also varies the incompatible embedding setting and how
+responses violate the JSON format requirement. The runner builds the recorded boundaries and
+stable case IDs from these definitions. Use `--cases PATH` to supply a different
+manifest of the same format.
 
 This is an attribution benchmark on controlled trace interventions. It does not
 execute a production retriever, train embeddings, or establish production-domain
@@ -31,17 +76,25 @@ rag-diagnose fault-test-runner --resume \
   --output-dir data/fault_runs/mechanisms
 ```
 
-Run a single mechanism for a quick check:
+Run the ten cases for one mechanism:
 
 ```bash
 rag-diagnose fault-test-runner \
   --mechanism OUTPUT_FORMAT_VIOLATION \
+  --request-interval-seconds 12.5 \
   --config configs/mechanism-benchmark.json \
   --output-dir data/fault_runs/format-check
 ```
 
 `--mechanism` is repeatable. Normal execution uses the configured Gemini model
-and credentials. This suite needs no downloaded corpus or separate RAG server.
+and credentials. The runner waits at least seven seconds between Gemini API
+attempts by default. Set `--request-interval-seconds` for your quota, accounting
+for other traffic in the same Google project. For example, 12.5 seconds limits
+one runner to at most five attempts in any minute. Retries follow the same
+pacing. Prepared cases, judge cache hits, and resumed checkpoints make no API
+requests. Allow about 19 minutes or more for a full run at the default interval
+if all 163 cases require inference. The suite needs no downloaded corpus or
+separate RAG server.
 Provider errors count as failed attempts and are saved; the CLI exits nonzero
 when errors occur. `--resume` retries errors and skips successful cases only
 when case content, settings, judge identity, and diagnostic source hash match.
@@ -82,7 +135,7 @@ rag-diagnose fault-test-runner \
 | `MISSING_SOURCE_INFORMATION` | Complete original corpus contains only unrelated information; normalized and indexed records match it. |
 | `EXTRACTION_LOSS` | Original document contains the limitation; normalized text and downstream chunks omit it. |
 | `CHUNK_FRAGMENTATION` | A contrastive limitation is split mid-sentence into neighboring chunks with exact offsets; the first fragment is selected without its qualification. |
-| `EMBEDDING_MISMATCH` | Query and document model configurations disagree; unrelated text is retrieved. |
+| `EMBEDDING_MISMATCH` | Query and document embedding model, revision, dimensions, or preprocessing disagree. |
 | `INDEXING_FAILURE` | An answer-bearing generated/embedded chunk is missing from the complete acknowledged indexed ID set. |
 | `TOP_K_EXCLUSION` | Deeper indexed candidates show the relevant chunk at rank 2, below actual top-K of 1. |
 | `RERANKING_DEGRADATION` | The relevant chunk enters retrieval and is removed by the reranker. |
@@ -92,8 +145,8 @@ rag-diagnose fault-test-runner \
 | `CONTEXT_DELIVERY_LOSS` | Assembled context contains the facts, but exact model request delivers unrelated text. |
 | `INCORRECT_EVIDENCE_EXTRACTION` | Delivered facts are contradicted by the captured answer. |
 | `PARTIAL_EVIDENCE_EXTRACTION` | Query asks for methods and limitation; both reach generation, but the response supplies only methods. |
-| `OUTPUT_FORMAT_VIOLATION` | JSON-only instruction receives a Markdown-fenced JSON response. |
-| `SPECIFICITY_MISMATCH` | Query explicitly asks for technical method names; answer gives only a generic description. |
+| `OUTPUT_FORMAT_VIOLATION` | A single-key JSON request receives fenced JSON, prose, an array, or an object with extra keys. |
+| `SPECIFICITY_MISMATCH` | The answer includes the correct requested facts and adds accurate details outside the explicit scope. |
 | Operational fallback | A recorded generation transport exception is attributed to the actual `generation` stage. |
 | Multiple faults | Embedding mismatch precedes an independent output format violation; embedding must remain primary. |
 | Compliant-format control | Valid JSON should clear the format mechanism without inventing another fault. |
@@ -115,14 +168,15 @@ rag-diagnose fault-test-runner \
   contribute false negatives.
 - `control_accuracy`: correct specified clear/unknown assessment with no invented
   faults. An expected abstention on the evidence-withheld control is correct.
-- `per_mechanism` and `confusion`: individual results and root attribution pairs.
+- `per_mechanism`: attempted cases, errors, correct roots and target assessments,
+  accuracy rates, and outcome counts for each single-fault group. `cases` retains
+  individual results and `confusion` retains root attribution pairs.
 
 The output directory contains `traces/`, separate `ground_truth.json`,
 `verdicts/`, resumable `results/`, and `report.json`. Verdicts retain evidence,
 original trace, model response, source revision and settings. A test judge can be
 injected in Python to verify runner plumbing; mock accuracy is not semantic judge
-accuracy. The full-corpus FP1–FP7 runner remains available only with
-`assessment_mode: "legacy_fp"` and the original manifest arguments.
+accuracy.
 
 ## Diagnostic Accuracy page
 
